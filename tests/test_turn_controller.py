@@ -1,0 +1,365 @@
+"""Turn-controller rules (T1–T16) against fakes: no network, no LLM, no Twilio."""
+import asyncio
+import unittest
+from types import SimpleNamespace
+
+from src.decision import phrases
+from src.decision.client import Answer, NullClient
+from src.models.session import ConversationMessage, SessionState
+from src.models.tools import ToolResult
+from src.orchestration.turn_controller import ControllerSettings, TurnController
+
+SLOW = 10.0  # timers a test isn't about
+
+
+class FakeSpan:
+    def __init__(self):
+        self.attrs, self.events = {}, []
+
+    def set_attribute(self, key, value):
+        self.attrs[key] = value
+
+    def set_attributes(self, attrs):
+        self.attrs.update(attrs)
+
+    def add_event(self, name, attributes=None):
+        self.events.append(name)
+
+
+class FakeVoice:
+    def __init__(self, text):
+        self.text, self.span, self.sent, self.ended = text, FakeSpan(), [], None
+
+    @property
+    def sent_text(self):
+        return "".join(self.sent).strip()
+
+    fully_played = False
+
+    def text_sent(self, token, last):
+        self.sent.append(token)
+
+    def message_added(self):
+        pass
+
+    def end(self, reason, end_ns=None):
+        self.ended = self.ended or reason
+
+
+class FakeTimeline:
+    greeting_text = "Hello. How can I help you today?"
+
+    def __init__(self):
+        self.turns = []
+
+    def start_turn(self, text, lang=None, last=None, raw=None):
+        voice = FakeVoice(text)
+        self.turns.append(voice)
+        return voice
+
+    def remember_agent_text(self, text):
+        pass
+
+
+class FakeSender:
+    def __init__(self):
+        self.spoken, self.end_calls = [], []
+
+    async def speak(self, token, last=False, **kwargs):
+        self.spoken.append(token)
+
+    async def end_session(self, handoff_data=None):
+        self.end_calls.append(handoff_data)
+
+
+class FakeDecider:
+    """Answers keyed by the caller's text: {"text": {"turn_need": ("lookup", 0.9), ...}}."""
+
+    def __init__(self, by_text=None):
+        self.by_text = by_text or {}
+
+    async def ask(self, state, questions):
+        answers = self.by_text.get(state["caller_message"])
+        return {k: Answer(*v) for k, v in answers.items()} if answers else None
+
+
+class FakeGraph:
+    """Stands in for conversation_graph.process_turn. Behaviours are keyed by the caller's text."""
+
+    def __init__(self):
+        self.calls, self.behaviours, self.gate_results = [], {}, []
+
+    async def __call__(self, state, text, sender, interrupted, voice, hooks=None, preamble=None):
+        self.calls.append(SimpleNamespace(text=text, preamble=preamble, hooks=hooks))
+        state.messages.append(ConversationMessage(role="user", content=text))
+        if preamble:
+            await sender.speak(preamble + " ")
+            voice.text_sent(preamble, False)
+            state.messages.append(ConversationMessage(role="assistant", content=preamble))
+        await self.behaviours.get(text, reply("Sure."))(self, state, sender, voice, hooks)
+
+
+def reply(text, before=None, after=None, tool=None):
+    async def behaviour(graph, state, sender, voice, hooks):
+        if before:
+            await before.wait()
+        if tool:
+            graph.gate_results.append(await hooks.gate_tool(tool, {}))
+        if text:
+            await sender.speak(text)
+            voice.text_sent(text, True)
+            state.messages.append(ConversationMessage(role="assistant", content=text))
+        if after:
+            await after.wait()
+    return behaviour
+
+
+async def settle(seconds=0.02):
+    await asyncio.sleep(seconds)
+
+
+class ControllerTest(unittest.IsolatedAsyncioTestCase):
+    def make(self, decider=None, **timers):
+        settings = dict(hold_s=SLOW, interrupt_recovery_s=SLOW, silence_s=SLOW, still_checking_s=SLOW, keypad_gap_s=SLOW)
+        settings.update(timers)
+        self.state = SessionState(call_sid="CA1", from_number="+1", to_number="+2")
+        self.sender, self.timeline, self.graph = FakeSender(), FakeTimeline(), FakeGraph()
+        self.tools_run = []
+
+        async def run_tool(name, args, state):
+            self.tools_run.append(name)
+            return ToolResult(tool_name=name, success=True)
+
+        self.c = TurnController(self.state, self.sender, self.timeline, decider or NullClient(), self.graph,
+                                run_tool, ControllerSettings(**settings))
+        return self.c
+
+    async def asyncTearDown(self):
+        await self.c.close()
+
+    def users(self):
+        return [m.content for m in self.state.messages if m.role == "user"]
+
+    async def test_T5_opener_before_main_model(self):
+        c = self.make(FakeDecider({"when is my appointment": {"turn_need": ("lookup", 0.95)}}))
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertIn(self.graph.calls[0].preamble, phrases.OPENERS["lookup"])
+
+    async def test_T1_no_decision_model_means_no_opener(self):
+        c = self.make()
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertIsNone(self.graph.calls[0].preamble)
+
+    async def test_T3_backchannel_dropped_while_agent_holds_floor(self):
+        hold = asyncio.Event()
+        c = self.make(FakeDecider({"okay": {"response": ("backchannel", 0.9)}}))
+        self.graph.behaviours["book tuesday"] = reply("One moment.", after=hold)
+        c.on_prompt("book tuesday")
+        await settle()
+        c.on_prompt("okay")
+        await settle()
+        hold.set()
+        await settle()
+        self.assertEqual(len(self.graph.calls), 1)
+        self.assertEqual(self.timeline.turns[1].ended, "dropped: backchannel")
+
+    async def test_T8_uncommitted_turn_cancelled_and_merged(self):
+        never = asyncio.Event()
+        c = self.make()
+        self.graph.behaviours["I need to"] = reply("", before=never)
+        c.on_prompt("I need to")
+        await settle()
+        c.on_prompt("reschedule")
+        await settle()
+        self.assertEqual(self.graph.calls[-1].text, "I need to reschedule")
+        self.assertEqual(self.users(), ["I need to reschedule"])
+
+    async def test_T9_committed_turn_queues_next_prompt(self):
+        hold = asyncio.Event()
+        c = self.make()
+        self.graph.behaviours["book tuesday"] = reply("Let me check.", after=hold)
+        c.on_prompt("book tuesday")
+        await settle()
+        c.on_prompt("or friday")
+        await settle()
+        self.assertEqual(len(self.graph.calls), 1)
+        hold.set()
+        await settle()
+        self.assertEqual([call.text for call in self.graph.calls], ["book tuesday", "or friday"])
+
+    async def test_T2_fragment_held_and_merged(self):
+        c = self.make(FakeDecider({"I want to see": {"complete": (False, 0.9)}}))
+        c.on_prompt("I want to see")
+        await settle()
+        c.on_prompt("Dr Lee")
+        await settle()
+        self.assertEqual([call.text for call in self.graph.calls], ["I want to see Dr Lee"])
+        self.assertEqual(self.timeline.turns[0].ended, "merged into next prompt")
+
+    async def test_T2_hold_released_after_timeout(self):
+        c = self.make(FakeDecider({"I want to see": {"complete": (False, 0.9)}}), hold_s=0.03)
+        c.on_prompt("I want to see")
+        await settle(0.08)
+        self.assertEqual([call.text for call in self.graph.calls], ["I want to see"])
+
+    async def test_T13_silence_ladder_ends_call(self):
+        c = self.make(silence_s=0.03)
+        for expected in ("Sorry, I didn't catch that. How can I help you today?", phrases.SILENCE_NUDGE, phrases.SILENCE_GOODBYE):
+            c.on_info("agentSpeaking", "on")
+            c.on_info("agentSpeaking", "off")
+            await settle(0.06)
+            self.assertEqual(self.sender.spoken[-1], expected)
+        self.assertEqual(self.sender.end_calls, [])
+        c.on_info("agentSpeaking", "on")
+        c.on_info("agentSpeaking", "off")  # goodbye finished playing
+        await settle()
+        self.assertEqual(self.sender.end_calls, [None])
+
+    async def test_T13_prompt_resets_silence(self):
+        c = self.make(silence_s=0.03)
+        c.on_info("agentSpeaking", "off")
+        await settle(0.06)
+        c.on_prompt("hi")
+        await settle()
+        c.on_info("agentSpeaking", "off")
+        await settle(0.06)
+        self.assertTrue(self.sender.spoken[-1].startswith("Sorry, I didn't catch that."))  # step 1 again, not the nudge
+
+    async def test_T10_T11_history_keeps_heard_part_and_replays(self):
+        c = self.make(interrupt_recovery_s=0.03)
+        full = "Your appointment is on Tuesday at 3pm. Would you like a reminder?"
+        self.graph.behaviours["when is it"] = reply(full)
+        c.on_prompt("when is it")
+        await settle()
+        c.on_info("agentSpeaking", "on")
+        c.on_interrupt("Your appointment is on Tuesday")
+        c.on_info("agentSpeaking", "off")
+        assistant = [m.content for m in self.state.messages if m.role == "assistant"]
+        self.assertEqual(assistant, ["Your appointment is on Tuesday..."])
+        await settle(0.06)
+        self.assertEqual(self.sender.spoken[-1], f"{phrases.REPLAY_PREFIX} {full}")
+
+    async def test_T11_real_prompt_cancels_replay(self):
+        c = self.make(interrupt_recovery_s=0.03)
+        self.graph.behaviours["when is it"] = reply("Your appointment is on Tuesday at 3pm.")
+        c.on_prompt("when is it")
+        await settle()
+        c.on_interrupt("Your appointment")
+        c.on_prompt("actually cancel it")
+        await settle(0.06)
+        self.assertFalse(any(s.startswith(phrases.REPLAY_PREFIX) for s in self.sender.spoken))
+
+    async def test_T14_booking_refused_until_confirmed(self):
+        c = self.make(FakeDecider({
+            "book 3pm tuesday": {"response": ("answered", 0.9)},
+            "yes": {"response": ("confirmed", 0.9)},
+        }))
+        self.graph.behaviours["book 3pm tuesday"] = reply("Shall I book it?", tool="schedule_appointment")
+        self.graph.behaviours["yes"] = reply("Booked.", tool="schedule_appointment")
+        c.on_prompt("book 3pm tuesday")
+        await settle()
+        c.on_prompt("yes")
+        await settle()
+        refused, allowed = self.graph.gate_results
+        self.assertFalse(refused.success)
+        self.assertIsNone(allowed)
+
+    async def test_T14_unknown_confirmation_is_not_blocked(self):
+        c = self.make()  # no decision model
+        self.graph.behaviours["yes"] = reply("Booked.", tool="schedule_appointment")
+        c.on_prompt("yes")
+        await settle()
+        self.assertEqual(self.graph.gate_results, [None])
+
+    async def test_T15_sms_sent_after_agent_finishes_speaking(self):
+        c = self.make()
+        self.graph.behaviours["yes"] = reply("You're booked.", tool="send_sms")
+        c.on_prompt("yes")
+        await settle()
+        self.assertTrue(self.graph.gate_results[0].success)
+        self.assertEqual(self.tools_run, [])
+        c.on_info("agentSpeaking", "on")
+        c.on_info("agentSpeaking", "off")
+        await settle()
+        self.assertEqual(self.tools_run, ["send_sms"])
+
+    async def test_T15_pending_sms_still_sent_if_caller_hangs_up(self):
+        c = self.make()
+        self.graph.behaviours["yes"] = reply("You're booked.", tool="send_sms")
+        c.on_prompt("yes")
+        await settle()
+        await c.close()
+        self.assertEqual(self.tools_run, ["send_sms"])
+
+    async def test_T4_repair_ladder(self):
+        c = self.make(FakeDecider({f"mumble {i}": {"response": ("unclear", 0.9)} for i in range(5)}))
+        for i in range(4):
+            c.on_prompt(f"mumble {i}")
+            await settle()
+        directives = [call.hooks.directive for call in self.graph.calls]
+        self.assertEqual(directives, [None, phrases.REPAIR_DIRECTIVES["readback"],
+                                      phrases.REPAIR_DIRECTIVES["choices"], phrases.REPAIR_DIRECTIVES["keypad"]])
+        c.on_prompt("mumble 4")
+        await settle()
+        self.assertEqual(self.sender.spoken[-1], phrases.HANDOFF)
+        c.on_info("agentSpeaking", "off")
+        await settle()
+        self.assertEqual(self.sender.end_calls, [{"reason": "not_understood"}])
+
+    async def test_T5_caller_asks_for_human(self):
+        c = self.make(FakeDecider({"get me a person": {"turn_need": ("human", 0.9)}}))
+        c.on_prompt("get me a person")
+        await settle()
+        self.assertEqual(self.graph.calls, [])
+        c.on_info("agentSpeaking", "off")
+        await settle()
+        self.assertEqual(self.sender.end_calls, [{"reason": "caller_asked"}])
+
+    async def test_T6_tool_opener_once_per_turn_and_never_repeated(self):
+        c = self.make()
+        hold = asyncio.Event()
+        self.graph.behaviours["a"] = reply("", after=hold)
+        c.on_prompt("a")
+        await settle()
+        hooks = self.graph.calls[0].hooks
+        first = hooks.tool_round_opener()
+        self.assertIn(first, phrases.OPENERS["tool"])
+        self.assertIsNone(hooks.tool_round_opener())
+        hold.set()
+
+    async def test_T7_still_checking_once(self):
+        hold = asyncio.Event()
+        c = self.make(still_checking_s=0.03)
+        self.graph.behaviours["book it"] = reply("One moment.", after=hold)
+        c.on_prompt("book it")
+        await settle(0.12)
+        hold.set()
+        await settle()
+        still = [s for s in self.sender.spoken if s.strip() in phrases.STILL_CHECKING]
+        self.assertEqual(len(still), 1)
+
+    async def test_keypad_digits_become_a_prompt(self):
+        c = self.make()
+        for d in "0115#":
+            c.on_dtmf(d)
+        await settle()
+        self.assertEqual(self.graph.calls[0].text, f"{phrases.KEYPAD_PREFIX} 0115")
+
+    async def test_T16_max_rounds_hands_off_after_speaking(self):
+        c = self.make()
+        hold = asyncio.Event()
+        self.graph.behaviours["x"] = reply("", after=hold)
+        c.on_prompt("x")
+        await settle()
+        self.assertEqual(self.graph.calls[0].hooks.max_rounds_reached(), phrases.HANDOFF)
+        hold.set()
+        await settle()
+        c.on_info("agentSpeaking", "off")
+        await settle()
+        self.assertEqual(self.sender.end_calls, [{"reason": "max_rounds"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

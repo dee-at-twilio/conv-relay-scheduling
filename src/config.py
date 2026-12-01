@@ -33,6 +33,21 @@ class AppConfig(BaseSettings):
     transcription_provider: str = "Deepgram"
     transcription_language: str = "en-US"
     speechModel: str = "flux"
+    interrupt_sensitivity: str = ""  # ConversationRelay interruptSensitivity; unset = Twilio default
+
+    # Turn controller (src/orchestration/turn_controller.py)
+    decision_provider: str = "none"  # "none" = no decision model (defaults everywhere) | "clef"
+    decision_url: str = ""
+    decision_api_key: str = ""
+    decision_model: str = "clef-flash"
+    decision_deadline_ms: int = 120
+    decision_threshold: float = 0.8
+    opener_last: bool = False  # True: opener plays as its own utterance; False: the reply flows on from it
+    hold_ms: int = 800
+    interrupt_recovery_ms: int = 3000
+    silence_ms: int = 5000
+    still_checking_ms: int = 2500
+    keypad_gap_ms: int = 2500
 
     @property
     def http_url(self) -> str:

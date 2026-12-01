@@ -17,7 +17,6 @@ class SessionState(BaseModel):
     to_number: str
     started_at: datetime = Field(default_factory=datetime.utcnow)
     messages: list[ConversationMessage] = []
-    user_interrupted: bool = False
     handoff_required: bool = False
     handoff_data: dict | None = None
     language: str = "en-US"

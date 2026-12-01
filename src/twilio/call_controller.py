@@ -15,6 +15,14 @@ _RELAY_EVENTS = "speaker-events tokens-played"
 _WELCOME_GREETING = "Hello. How can I help you today?"
 
 
+def _turn_taking_attrs() -> dict:
+    """Keypad digits feed the turn controller's repair ladder and silence nudge; sensitivity is tunable for noisy lines."""
+    attrs: dict = {"dtmf_detection": True}
+    if config.interrupt_sensitivity:
+        attrs["interrupt_sensitivity"] = config.interrupt_sensitivity
+    return attrs
+
+
 def _evaluate_status_callback(data: dict) -> dict | None:
     """
     Decide whether a status callback is worth surfacing to the conversation.
@@ -35,11 +43,12 @@ async def incoming_call():
     connect = Connect(action=config.http_url + "/action")
     relay = connect.conversation_relay(
         url=config.ws_url,
-        welcome_greeting=_WELCOME_GREETING,
+        # welcome_greeting=_WELCOME_GREETING,
         voice=config.tts_voice,
         language=config.tts_language,
         transcription_language=config.transcription_language,
         events=_RELAY_EVENTS,
+        **_turn_taking_attrs(),
     )
     # Echoed back in the setup message so tracing knows what the agent said before the first turn
     relay.parameter(name="welcome_greeting", value=_WELCOME_GREETING)
@@ -110,6 +119,7 @@ async def action_callback(request: Request):
             stt_speechModel=config.speechModel,
             transcription_language=config.transcription_language,
             events=_RELAY_EVENTS,
+            **_turn_taking_attrs(),
         )
         response.append(connect)
         return Response(content=str(response), media_type="application/xml")

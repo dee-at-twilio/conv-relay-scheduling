@@ -9,6 +9,7 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from src.config import config
+from src.decision.client import DecisionClient, build_client
 from src.events.event_bus import event_bus
 from src.events.event_types import SessionEvent, TranscriptEvent
 from src.llm.translate import translate
@@ -17,13 +18,37 @@ from src.models.relay import (
 )
 from src.models.session import SessionState
 from src.orchestration.conversation_graph import process_turn
+from src.orchestration.turn_controller import ControllerSettings, TurnController
 from src.session.session_manager import session_manager
+from src.tools.registry import tool_registry
 from src.twilio.bridge_manager import BridgeParticipant, bridge_manager
 from src.twilio.relay_sender import ConversationRelaySender
 from src.twilio.turn_timeline import TurnTimeline
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
+
+_decider: DecisionClient | None = None  # one client (and connection pool) shared by all calls
+
+
+def _decision_client() -> DecisionClient:
+    global _decider
+    if _decider is None:
+        _decider = build_client(config.decision_provider, config.decision_url, config.decision_api_key,
+                                config.decision_model, config.decision_deadline_ms)
+    return _decider
+
+
+def _controller_settings() -> ControllerSettings:
+    return ControllerSettings(
+        threshold=config.decision_threshold,
+        opener_last=config.opener_last,
+        hold_s=config.hold_ms / 1000,
+        interrupt_recovery_s=config.interrupt_recovery_ms / 1000,
+        silence_s=config.silence_ms / 1000,
+        still_checking_s=config.still_checking_ms / 1000,
+        keypad_gap_s=config.keypad_gap_ms / 1000,
+    )
 
 
 async def handle_relay_websocket(ws: WebSocket) -> None:
@@ -135,12 +160,15 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
     )
     session_manager.register_sender(call_sid, sender)
     event_bus.publish(SessionEvent(call_sid=call_sid, event="started", from_number=setup.from_ or ""))
-    interrupted = asyncio.Event()
     call_span = trace.get_current_span()
     timeline = TurnTimeline(call_sid)
     greeting = (setup.customParameters or {}).get("welcome_greeting")
     if greeting:  # only set on the first connection, not on reconnects
         timeline.start_greeting(str(greeting))
+    decider = _decision_client()
+    decider.warm()  # opens the Clef connection while the greeting plays; its span nests under the call span
+    controller = TurnController(state, sender, timeline, decider, process_turn, tool_registry.run,
+                                _controller_settings())
 
     try:
         async for raw in ws.iter_text():
@@ -158,21 +186,21 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
                 case PromptMessage():
                     logger.info("prompt callSid=%s text=%r", call_sid, msg.voicePrompt)
                     event_bus.publish(TranscriptEvent(call_sid=call_sid, role="user", text=msg.voicePrompt))
-                    turn = timeline.start_turn(msg.voicePrompt, msg.lang, msg.last, raw)  # here, so it nests under the call span
-                    asyncio.create_task(process_turn(state, msg.voicePrompt, sender, interrupted, turn))
+                    controller.on_prompt(msg.voicePrompt, msg.lang, msg.last, raw)  # here, so its turn span nests under the call span
 
                 case InfoMessage():
                     logger.debug("info callSid=%s name=%s value=%r", call_sid, msg.name, msg.value)
                     timeline.on_info(msg.name, msg.value)
+                    controller.on_info(msg.name, msg.value)
 
                 case InterruptMessage():
                     logger.info("interrupt callSid=%s", call_sid)
-                    interrupted.set()
-                    state.user_interrupted = True
                     timeline.on_interrupt(msg.utteranceUntilInterrupt, msg.durationUntilInterruptMs)
+                    controller.on_interrupt(msg.utteranceUntilInterrupt)
 
                 case DTMFMessage():
                     logger.info("dtmf callSid=%s digit=%s", call_sid, msg.digit)
+                    controller.on_dtmf(msg.digit)
 
                 case ErrorMessage():
                     logger.error("relay error callSid=%s desc=%s", call_sid, msg.description)
@@ -186,6 +214,7 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
     except WebSocketDisconnect:
         logger.info("relay WS disconnected callSid=%s", call_sid)
     finally:
+        await controller.close()
         session_manager.end_session(call_sid)
         event_bus.publish(SessionEvent(call_sid=call_sid, event="ended"))
         timeline.end_call()

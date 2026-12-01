@@ -22,6 +22,12 @@ class TextToken:
 
 
 @dataclass
+class ToolCallStart:
+    """The model has started a tool call; its arguments are still streaming."""
+    name: str = ""
+
+
+@dataclass
 class ToolCallEvent:
     id: str = ""
     name: str = ""
@@ -32,9 +38,10 @@ async def stream_completion(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     interrupted: asyncio.Event | None = None,
-) -> AsyncIterator[TextToken | ToolCallEvent]:
+) -> AsyncIterator[TextToken | ToolCallStart | ToolCallEvent]:
     """
-    Yields TextToken for streamed text and ToolCallEvent when the LLM calls a tool.
+    Yields TextToken for streamed text, ToolCallStart as soon as a tool call begins, and
+    ToolCallEvent once its arguments are complete.
     Stops early if `interrupted` is set (text tokens only — tool calls always complete).
     """
     kwargs: dict[str, Any] = {
@@ -84,6 +91,7 @@ async def stream_completion(
                 idx = tc.index
                 if idx not in tool_calls:
                     tool_calls[idx] = {"id": "", "name": "", "arguments": ""}
+                    yield ToolCallStart(name=tc.function.name or "")
                 if tc.id:
                     tool_calls[idx]["id"] = tc.id
                 if tc.function.name:

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import logging
 from typing import Any
 
@@ -42,7 +43,9 @@ class SendSmsTool(BaseTool):
         logger.info("tool=%s to=%s", self.name, to)
         try:
             client = Client(config.twilio_account_sid, config.twilio_auth_token)
-            sms = client.messages.create(
+            # Blocking HTTP call: run it off the event loop so the call's audio and timers keep going
+            sms = await asyncio.to_thread(
+                client.messages.create,
                 to=to,
                 from_=config.twilio_phone_number,
                 body=message,

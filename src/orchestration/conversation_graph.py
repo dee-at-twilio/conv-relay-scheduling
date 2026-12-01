@@ -11,9 +11,10 @@ from opentelemetry.trace import Status, StatusCode
 from src.events.event_bus import event_bus
 from src.events.event_types import TranscriptEvent
 from src.events.event_types import ToolCallEvent as ToolCallUIEvent
-from src.llm.llm_service import stream_completion, TextToken, ToolCallEvent
+from src.llm.llm_service import stream_completion, TextToken, ToolCallEvent, ToolCallStart
 from src.llm.system_prompt import build_system_prompt
 from src.models.session import ConversationMessage, SessionState
+from src.models.tools import ToolResult
 from src.tools.registry import tool_registry
 from src.twilio.relay_sender import ConversationRelaySender
 from src.twilio.turn_timeline import VoiceTurn
@@ -23,6 +24,24 @@ tracer = trace.get_tracer(__name__)
 
 _MAX_TOOL_ROUNDS = 5
 _SENTENCE_ENDS = {".", "!", "?"}
+
+
+class TurnHooks:
+    """How a turn controller steers one turn. The defaults give plain, unsteered behaviour."""
+
+    directive: str | None = None  # extra system instruction for this turn only
+    opener_last: bool = False     # send openers as a complete utterance (True) or let the reply flow on (False)
+
+    def tool_round_opener(self) -> str | None:
+        """Called when the model starts a tool call before saying anything this turn."""
+        return None
+
+    async def gate_tool(self, name: str, args: dict) -> ToolResult | None:
+        """Return a result to use instead of running the tool, or None to run it."""
+        return None
+
+    def max_rounds_reached(self) -> str:
+        return "I'm sorry, I wasn't able to complete that. Let me transfer you to someone who can help."
 
 
 def _build_messages(state: SessionState) -> list[dict]:
@@ -53,13 +72,16 @@ async def process_turn(
     sender: ConversationRelaySender,
     interrupted: asyncio.Event,
     turn: VoiceTurn,
+    hooks: TurnHooks | None = None,
+    preamble: str | None = None,
 ) -> None:
+    """`preamble`: an opener to speak and record before the first LLM request, so the model continues from it."""
     # The turn span is owned by TurnTimeline (it outlives processing until the agent stops speaking);
     # make it current here so llm and tool spans nest under it.
     with trace.use_span(turn.span, end_on_exit=False):
         turn.processing_started(len(state.messages))
         try:
-            await _run_turn(state, user_text, sender, interrupted, turn)
+            await _run_turn(state, user_text, sender, interrupted, turn, hooks or TurnHooks(), preamble)
             if turn.sent_text:
                 turn.span.set_attribute(SpanAttributes.OUTPUT_VALUE, turn.sent_text)
         except Exception as exc:
@@ -92,14 +114,19 @@ async def _run_turn(
     sender: ConversationRelaySender,
     interrupted: asyncio.Event,
     turn: VoiceTurn,
+    hooks: TurnHooks,
+    preamble: str | None,
 ) -> None:
-    state.user_interrupted = False
-    interrupted.clear()
     _add(state, turn, ConversationMessage(role="user", content=user_text))
+    if preamble:
+        await _say(sender, turn, preamble + " ", last=hooks.opener_last)
+        _add(state, turn, ConversationMessage(role="assistant", content=preamble))
     tools = tool_registry.get_openai_schema()
 
     for round_num in range(_MAX_TOOL_ROUNDS):
         messages = _build_messages(state)
+        if hooks.directive:
+            messages.append({"role": "system", "content": hooks.directive})
         turn.llm_round(round_num, len(state.messages))
         reply_tokens: list[str] = []
         tool_calls: list[ToolCallEvent] = []
@@ -118,6 +145,13 @@ async def _run_turn(
                         if sentence:
                             event_bus.publish(TranscriptEvent(call_sid=state.call_sid, role="assistant", text=sentence))
                         sentence_buf = []
+                elif isinstance(event, ToolCallStart):
+                    # The model is going quiet to call a tool; cover the gap if nothing has been said yet
+                    if not reply_tokens and not turn.sent_text:
+                        opener = hooks.tool_round_opener()
+                        if opener:
+                            await _say(sender, turn, opener + " ", last=hooks.opener_last)
+                            reply_tokens.append(opener)
                 elif isinstance(event, ToolCallEvent):
                     tool_calls.append(event)
         except Exception as exc:
@@ -162,7 +196,7 @@ async def _run_turn(
             }) as tool_span:
                 tool_started = time.perf_counter()
                 try:
-                    result = await tool_registry.run(tc.name, tc.arguments, state)
+                    result = await hooks.gate_tool(tc.name, tc.arguments) or await tool_registry.run(tc.name, tc.arguments, state)
                 finally:
                     turn.add_tools_ms((time.perf_counter() - tool_started) * 1000)
                 result_json = json.dumps(result.model_dump())
@@ -193,4 +227,4 @@ async def _run_turn(
             state.language = new_lang
 
     logger.warning("hit max tool rounds callSid=%s", state.call_sid)
-    await _say(sender, turn, "I'm sorry, I wasn't able to complete that. Let me transfer you to someone who can help.", last=True)
+    await _say(sender, turn, hooks.max_rounds_reached(), last=True)
