@@ -34,8 +34,11 @@ _decider: DecisionClient | None = None  # one client (and connection pool) share
 def _decision_client() -> DecisionClient:
     global _decider
     if _decider is None:
-        _decider = build_client(config.decision_provider, config.decision_url, config.decision_api_key,
-                                config.decision_model, config.decision_deadline_ms)
+        if config.decision_provider == "jev":
+            url, api_key, model = config.jev_url, config.jev_api_key, config.jev_model
+        else:
+            url, api_key, model = config.decision_url, config.decision_api_key, config.decision_model
+        _decider = build_client(config.decision_provider, url, api_key, model, config.decision_deadline_ms)
     return _decider
 
 
@@ -195,8 +198,8 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
 
                 case InterruptMessage():
                     logger.info("interrupt callSid=%s", call_sid)
+                    controller.on_interrupt(msg.utteranceUntilInterrupt)  # first: the timeline may end the turn span
                     timeline.on_interrupt(msg.utteranceUntilInterrupt, msg.durationUntilInterruptMs)
-                    controller.on_interrupt(msg.utteranceUntilInterrupt)
 
                 case DTMFMessage():
                     logger.info("dtmf callSid=%s digit=%s", call_sid, msg.digit)

@@ -1,6 +1,6 @@
 import unittest
 
-from src.decision import policy
+from src.decision import client, policy
 from src.decision.client import Answer
 
 
@@ -30,17 +30,41 @@ class DecideTest(unittest.TestCase):
     def test_human(self):
         self.assertTrue(policy.decide({"turn_need": Answer("human", 0.9)}, 0.8).wants_human)
 
+    def test_misheard_yes_does_not_confirm(self):
+        d = policy.decide({"response": Answer("confirmed", 0.9), "clarity": Answer("misheard", 0.9)}, 0.8)
+        self.assertIs(d.confirmed, False)
+
+    def test_unsure_misheard_is_ignored(self):
+        d = policy.decide({"response": Answer("confirmed", 0.9), "clarity": Answer("misheard", 0.6)}, 0.8)
+        self.assertIsNone(d.clarity)
+        self.assertTrue(d.confirmed)
+
 
 class LaddersTest(unittest.TestCase):
-    def test_unclear_streak(self):
-        self.assertEqual(policy.next_unclear_streak(1, "unclear"), 2)
-        self.assertEqual(policy.next_unclear_streak(3, "answered"), 0)
-        self.assertEqual(policy.next_unclear_streak(3, None), 3)
-        self.assertEqual(policy.next_unclear_streak(3, "backchannel"), 3)
+    def test_streaks(self):
+        self.assertEqual(policy.next_streak(1, "vague", "vague"), 2)
+        self.assertEqual(policy.next_streak(3, "clear", "vague"), 0)
+        self.assertEqual(policy.next_streak(3, None, "vague"), 3)
+        self.assertEqual(policy.next_streak(3, "misheard", "vague"), 3)  # the other label is no evidence
+        self.assertEqual(policy.next_streak(0, "misheard", "misheard"), 1)
 
     def test_repair_steps(self):
         self.assertEqual([policy.repair_step(n) for n in range(7)],
                          [None, None, "readback", "choices", "keypad", "handoff", "handoff"])
+
+    def test_misheard_steps(self):
+        self.assertEqual([policy.misheard_step(n) for n in range(5)],
+                         [None, "check", "noisy", "offer_person", "offer_person"])
+
+
+class WireFormatTest(unittest.TestCase):
+    def test_choice_sends_descriptions(self):
+        q = client._to_question(policy.CLARITY)
+        self.assertEqual(list(q["criteria"]), ["clear", "vague", "misheard"])
+        self.assertTrue(q["criteria"]["misheard"].startswith("Looks like a speech-recognition error"))
+
+    def test_choice_without_descriptions_sends_names(self):
+        self.assertEqual(client._to_question(policy.TURN_NEED)["criteria"]["answer_now"], "answer now")
 
     def test_silence_steps(self):
         self.assertEqual([policy.silence_step(n) for n in (1, 2, 3, 4)], ["reprompt", "nudge", "end", "end"])
@@ -61,10 +85,17 @@ class TextTest(unittest.TestCase):
 
     def test_heard_part_includes_earlier_text(self):
         full = "I found two times on Tuesday."
-        self.assertEqual(policy.heard_part(full, "One moment. I found two times"), "I found two times")
+        self.assertEqual(policy.heard_part(full, "One moment. I found two times on Tues"), "I found two times on Tues")
 
     def test_heard_part_none(self):
         self.assertEqual(policy.heard_part("I found two times on Tuesday.", "One moment."), "")
+
+    def test_unheard_part(self):
+        full = "I found your appointment, at 10:00 AM. If you need to change it, let me know!"
+        self.assertEqual(policy.unheard_part(full, "I found your appointment, at 10:00 AM.If you"),
+                         "need to change it, let me know!")
+        self.assertEqual(policy.unheard_part(full, ""), full)
+        self.assertEqual(policy.unheard_part("Booked.", "Booked."), "")
 
     def test_replay_restarts_cut_sentence(self):
         full = "I found two times. Tuesday at 3pm or Wednesday at 10am. Which works?"

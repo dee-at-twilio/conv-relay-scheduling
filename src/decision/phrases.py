@@ -1,6 +1,10 @@
 """Everything the controller says or instructs without the main LLM. Content only, no logic."""
 
 # Openers never state facts: no dates, times, names or outcomes. Each is used at most once per call.
+# Spoken as soon as the decision model says the turn needs a lookup or booking change (T5), before the main model
+# has decided whether to call a tool, so they must be true either way: no promise of a lookup.
+ACKNOWLEDGEMENTS = ("Got it.", "Alright.", "I see.")
+# Spoken when the main model actually starts a tool call (T6), by the kind the decision model gave, else "tool".
 OPENERS = {
     "lookup": ("Let me pull that up.", "One moment while I look that up.", "Let me check on that for you."),
     "availability": ("Let me see what's open.", "Let me check the schedule.", "One moment while I check availability."),
@@ -16,6 +20,14 @@ SILENCE_GOODBYE = "I'll let you go for now. Please call back anytime. Goodbye."
 
 HANDOFF = "Let me transfer you to someone who can help. One moment."
 REPLAY_PREFIX = "Sorry, as I was saying."
+
+# For the main model on the caller's next turn after cutting the agent off. The last sentence stops the model treating
+# the unheard part as a to-do and ignoring what the caller said (2026-12-04 17:39 call).
+_CUT_OFF_RESPOND = " Respond to what the caller says now. Repeat what they missed only if it still matters."
+CUT_OFF_NOTE = ('The caller cut off your previous reply. They heard: "{heard}". They did not hear: "{unheard}".'
+                + _CUT_OFF_RESPOND)
+CUT_OFF_NOTE_NOTHING_HEARD = ('The caller cut off your previous reply before hearing any of it: "{unheard}".'
+                              + _CUT_OFF_RESPOND)
 KEYPAD_PREFIX = "Keypad entry:"
 
 # Repair ladder: the controller picks the strategy, the main model words it.
@@ -25,6 +37,17 @@ REPAIR_DIRECTIVES = {
     "choices": "The caller's answers are still unclear. Offer exactly two concrete options to choose from.",
     "keypad": "Understanding by voice is failing. If you need a number or a date, ask the caller to type it on "
               "their phone keypad followed by the pound key. Otherwise ask one short, simple question.",
+}
+
+# The caller's words may have been transcribed wrongly (clarity = misheard). Check, never drop: the turn still goes to
+# the main model, which has the whole conversation to make a best guess.
+MISHEARD_DIRECTIVES = {
+    "check": "The transcript of the caller's words may be wrong, for example because of background noise. If you can "
+             "guess what they meant, check it with one short yes or no question. Otherwise ask them to say it again. "
+             "Don't act on it yet.",
+    "noisy": "The line may be noisy. Briefly say you're having trouble hearing and ask them to say it again in a few "
+             "words. If you need a number or a date, ask them to type it on their phone keypad followed by the pound key.",
+    "offer_person": "You still can't make out what the caller is saying. Offer to transfer them to a person.",
 }
 
 # Tool results returned by the controller instead of running the tool

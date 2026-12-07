@@ -76,9 +76,10 @@ class FakeDecider:
     """Answers keyed by the caller's text: {"text": {"turn_need": ("lookup", 0.9), ...}}."""
 
     def __init__(self, by_text=None):
-        self.by_text = by_text or {}
+        self.by_text, self.asked = by_text or {}, []
 
     async def ask(self, state, questions):
+        self.asked.append(state["caller_message"])
         answers = self.by_text.get(state["caller_message"])
         return {k: Answer(*v) for k, v in answers.items()} if answers else None
 
@@ -91,6 +92,7 @@ class FakeGraph:
 
     async def __call__(self, state, text, sender, interrupted, voice, hooks=None, preamble=None):
         self.calls.append(SimpleNamespace(text=text, preamble=preamble, hooks=hooks))
+        self.interrupted = interrupted
         state.messages.append(ConversationMessage(role="user", content=text))
         if preamble:
             await sender.speak(preamble + " ")
@@ -140,11 +142,13 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
     def users(self):
         return [m.content for m in self.state.messages if m.role == "user"]
 
-    async def test_T5_opener_before_main_model(self):
+    async def test_T5_acknowledges_at_once_and_announces_lookup_only_on_a_tool_call(self):
         c = self.make(FakeDecider({"when is my appointment": {"turn_need": ("lookup", 0.95)}}))
         c.on_prompt("when is my appointment")
         await settle()
-        self.assertIn(self.graph.calls[0].preamble, phrases.OPENERS["lookup"])
+        call = self.graph.calls[0]
+        self.assertIn(call.preamble, phrases.ACKNOWLEDGEMENTS)  # true whether or not a lookup follows
+        self.assertIn(call.hooks.tool_round_opener(), phrases.OPENERS["lookup"])  # the model started a tool call
 
     async def test_T1_no_decision_model_means_no_opener(self):
         c = self.make()
@@ -188,6 +192,46 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         hold.set()
         await settle()
         self.assertEqual([call.text for call in self.graph.calls], ["book tuesday", "or friday"])
+
+    async def test_T9_queued_prompt_asks_decision_model_once(self):
+        hold = asyncio.Event()
+        decider = FakeDecider()
+        c = self.make(decider)
+        self.graph.behaviours["book tuesday"] = reply("Let me check.", after=hold)
+        c.on_prompt("book tuesday")
+        await settle()
+        c.on_prompt("or friday")
+        await settle()
+        hold.set()
+        await settle()
+        self.assertEqual(decider.asked, ["book tuesday", "or friday"])
+
+    async def test_T10_interrupted_opener_does_not_stop_the_answer(self):
+        looked_up = asyncio.Event()
+        c = self.make(interrupt_recovery_s=0.03)
+        stopped = []
+
+        async def opener_then_answer(graph, state, sender, voice, hooks):
+            hooks.round_starting()
+            await sender.speak("Let me check that. ")
+            voice.text_sent("Let me check that. ", False)
+            state.messages.append(ConversationMessage(role="assistant", content="Let me check that."))
+            await looked_up.wait()  # the tool runs
+            hooks.round_starting()
+            stopped.append(graph.interrupted.is_set())
+            await reply("You have two appointments.")(graph, state, sender, voice, hooks)
+            hooks.turn_finishing()
+
+        self.graph.behaviours["my appointments"] = opener_then_answer
+        c.on_prompt("my appointments")
+        await settle()
+        c.on_interrupt("Let me")  # the caller talks over the opener
+        looked_up.set()
+        await settle(0.06)
+        self.assertEqual(stopped, [False])
+        assistant = [m.content for m in self.state.messages if m.role == "assistant"]
+        self.assertEqual(assistant, ["Let me...", "You have two appointments."])
+        self.assertFalse(any(s.startswith(phrases.REPLAY_PREFIX) for s in self.sender.spoken))
 
     async def test_T2_fragment_held_and_merged(self):
         c = self.make(FakeDecider({"I want to see": {"complete": (False, 0.9)}}))
@@ -241,6 +285,34 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         await settle(0.06)
         self.assertEqual(self.sender.spoken[-1], f"{phrases.REPLAY_PREFIX} {full}")
 
+    async def test_T10_next_turn_is_told_what_was_cut_off(self):
+        c = self.make()
+        self.graph.behaviours["when is it"] = reply("Your appointment is on Tuesday at 3pm with Dr Lee.")
+        c.on_prompt("when is it")
+        await settle()
+        c.on_interrupt("Your appointment is on Tuesday")
+        c.on_prompt("go on")
+        await settle()
+        note = self.graph.calls[-1].hooks.cut_off_note
+        self.assertIn('They heard: "Your appointment is on Tuesday"', note)
+        self.assertIn('They did not hear: "at 3pm with Dr Lee."', note)
+        self.assertIsNone(self.graph.calls[-1].hooks.directive)
+        c.on_prompt("thanks")
+        await settle()
+        self.assertIsNone(self.graph.calls[-1].hooks.cut_off_note)  # only the turn right after the cut-off
+
+    async def test_T3_okay_after_cut_off_goes_to_the_model(self):
+        c = self.make(FakeDecider({"okay": {"response": ("backchannel", 0.9)}}), interrupt_recovery_s=0.03)
+        self.graph.behaviours["when is it"] = reply("Your appointment is on Tuesday at 3pm.")
+        c.on_prompt("when is it")
+        await settle()
+        c.on_interrupt("Your appointment")
+        c.on_prompt("okay")
+        await settle(0.06)
+        self.assertEqual([call.text for call in self.graph.calls], ["when is it", "okay"])
+        self.assertIn('They did not hear: "is on Tuesday at 3pm."', self.graph.calls[-1].hooks.cut_off_note)
+        self.assertFalse(any(s.startswith(phrases.REPLAY_PREFIX) for s in self.sender.spoken))
+
     async def test_T11_real_prompt_cancels_replay(self):
         c = self.make(interrupt_recovery_s=0.03)
         self.graph.behaviours["when is it"] = reply("Your appointment is on Tuesday at 3pm.")
@@ -265,6 +337,29 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         refused, allowed = self.graph.gate_results
         self.assertFalse(refused.success)
         self.assertIsNone(allowed)
+
+    async def test_T14_misheard_yes_does_not_confirm(self):
+        c = self.make(FakeDecider({"yes": {"response": ("confirmed", 0.9), "clarity": ("misheard", 0.9)}}))
+        self.graph.behaviours["yes"] = reply("Booked.", tool="schedule_appointment")
+        c.on_prompt("yes")
+        await settle()
+        self.assertFalse(self.graph.gate_results[0].success)
+
+    async def test_T4_misheard_checks_and_never_drops(self):
+        texts = ["tuesday at the bar", "bar the at", "the the"]
+        c = self.make(FakeDecider({**{t: {"clarity": ("misheard", 0.9)} for t in texts},
+                                   "tuesday at two": {"clarity": ("clear", 0.9)},
+                                   "uh at the": {"clarity": ("misheard", 0.9)}}))
+        for t in [*texts, "tuesday at two", "uh at the"]:
+            c.on_prompt(t)
+            await settle()
+        self.assertEqual([call.text for call in self.graph.calls], [*texts, "tuesday at two", "uh at the"])
+        self.assertEqual([call.hooks.directive for call in self.graph.calls], [
+            phrases.MISHEARD_DIRECTIVES["check"], phrases.MISHEARD_DIRECTIVES["noisy"],
+            phrases.MISHEARD_DIRECTIVES["offer_person"], None,
+            phrases.MISHEARD_DIRECTIVES["check"],  # a clear answer reset the streak
+        ])
+        self.assertEqual(self.sender.end_calls, [])
 
     async def test_T14_unknown_confirmation_is_not_blocked(self):
         c = self.make()  # no decision model
@@ -294,7 +389,7 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tools_run, ["send_sms"])
 
     async def test_T4_repair_ladder(self):
-        c = self.make(FakeDecider({f"mumble {i}": {"response": ("unclear", 0.9)} for i in range(5)}))
+        c = self.make(FakeDecider({f"mumble {i}": {"clarity": ("vague", 0.9)} for i in range(5)}))
         for i in range(4):
             c.on_prompt(f"mumble {i}")
             await settle()
@@ -334,11 +429,27 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         c = self.make(still_checking_s=0.03)
         self.graph.behaviours["book it"] = reply("One moment.", after=hold)
         c.on_prompt("book it")
+        await settle()
+        c.on_info("agentSpeaking", "on")  # "One moment." plays, then dead air while the turn is still working
+        c.on_info("agentSpeaking", "off")
         await settle(0.12)
         hold.set()
         await settle()
         still = [s for s in self.sender.spoken if s.strip() in phrases.STILL_CHECKING]
         self.assertEqual(len(still), 1)
+
+    async def test_T7_not_while_audio_plays_or_text_waits(self):
+        # 2026-12-04 17:06 call: the reply's own preamble was still playing when the answer was ready
+        hold = asyncio.Event()
+        c = self.make(still_checking_s=0.03)
+        self.graph.behaviours["look me up"] = reply("Let me check your information.", after=hold)
+        c.on_prompt("look me up")
+        await settle(0.06)  # text sent, audio not started yet: it's waiting to play, not dead air
+        c.on_info("agentSpeaking", "on")
+        await settle(0.06)  # audio playing
+        hold.set()
+        await settle()
+        self.assertFalse([s for s in self.sender.spoken if s.strip() in phrases.STILL_CHECKING])
 
     async def test_keypad_digits_become_a_prompt(self):
         c = self.make()

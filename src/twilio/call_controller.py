@@ -12,14 +12,29 @@ router = APIRouter()
 _RECONNECT_ERROR_CODE = 64105
 # Speaker + playback events let tracing measure STT and TTS latency (see src/twilio/turn_timeline.py)
 _RELAY_EVENTS = "speaker-events tokens-played"
-_WELCOME_GREETING = "Hello. How can I help you today?"
+_WELCOME_GREETING = "Hello. I am the scheduling assistant. How can I help you today?"
 
 
-def _turn_taking_attrs() -> dict:
-    """Keypad digits feed the turn controller's repair ladder and silence nudge; sensitivity is tunable for noisy lines."""
-    attrs: dict = {"dtmf_detection": True}
-    if config.interrupt_sensitivity:
-        attrs["interrupt_sensitivity"] = config.interrupt_sensitivity
+def _relay_attrs() -> dict:
+    """ConversationRelay settings shared by new and reconnected calls, so a reconnect sounds and listens the same.
+    Keyword names become the TwiML attributes in camelCase (speech_model → speechModel)."""
+    attrs: dict = {
+        "url": config.ws_url,
+        "voice": config.tts_voice,
+        "language": config.tts_language,
+        "transcription_language": config.transcription_language,
+        "transcription_provider": config.transcription_provider,
+        "speech_model": config.speechModel,
+        "events": _RELAY_EVENTS,
+        "dtmf_detection": True,  # keypad digits feed the repair ladder and silence nudge
+        "interrupt_sensitivity": "high",  # always: the caller must be able to stop the agent by talking
+        "turn_detection": config.turn_detection,
+        "ignore_backchannel": config.ignore_backchannel,
+        "echo_prompt_filtering": config.echo_prompt_filtering,
+    }
+    for name, value in (("eot_threshold", config.eot_threshold), ("speech_timeout", config.speech_timeout)):
+        if value:  # unset: Twilio's default
+            attrs[name] = value
     return attrs
 
 
@@ -42,13 +57,8 @@ async def incoming_call():
     response = VoiceResponse()
     connect = Connect(action=config.http_url + "/action")
     relay = connect.conversation_relay(
-        url=config.ws_url,
-        # welcome_greeting=_WELCOME_GREETING,
-        voice=config.tts_voice,
-        language=config.tts_language,
-        transcription_language=config.transcription_language,
-        events=_RELAY_EVENTS,
-        **_turn_taking_attrs(),
+        welcome_greeting=_WELCOME_GREETING,
+        **_relay_attrs(),
     )
     # Echoed back in the setup message so tracing knows what the agent said before the first turn
     relay.parameter(name="welcome_greeting", value=_WELCOME_GREETING)
@@ -110,17 +120,7 @@ async def action_callback(request: Request):
     if error_code and int(error_code) == _RECONNECT_ERROR_CODE:
         # Reconnect — issue a fresh ConversationRelay
         connect = Connect()
-        connect.conversation_relay(
-            url=config.ws_url,
-            voice=config.tts_voice,
-            language=config.tts_language,
-            ttsProvider=config.tts_provider,
-            transcriptionProvider=config.transcription_provider,
-            stt_speechModel=config.speechModel,
-            transcription_language=config.transcription_language,
-            events=_RELAY_EVENTS,
-            **_turn_taking_attrs(),
-        )
+        connect.conversation_relay(**_relay_attrs())
         response.append(connect)
         return Response(content=str(response), media_type="application/xml")
 

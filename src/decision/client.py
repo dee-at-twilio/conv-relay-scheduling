@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import ssl
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import certifi
 import httpx
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
@@ -30,6 +33,17 @@ _TRACE_MARKERS = {
 }
 
 
+def _tls_context() -> ssl.SSLContext:
+    """Certificate checking for decision-model requests, without Python 3.13+'s extra strict X.509 checks.
+    Zscaler TLS inspection re-signs api.typesafe.ai with an intermediate CA whose Basic Constraints aren't
+    marked critical, which only the strict checks reject. The chain and hostname are still verified.
+    Trusts SSL_CERT_FILE if set (a bundle that includes the Zscaler root), otherwise certifi, as httpx does.
+    Temporary: to be replaced by the OS trust store (truststore)."""
+    ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or certifi.where())
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return ctx
+
+
 def _set_outcome(outcome: str) -> None:
     """Record on the current span (the turn) what the turn got: answered | late | error | cutoff | off."""
     trace.get_current_span().set_attribute("decision.outcome", outcome)
@@ -41,6 +55,7 @@ class Question:
     kind: str  # "yes_no" | "choice" | "score"
     text: str
     options: tuple[str, ...] = ()
+    descriptions: tuple[str, ...] = ()  # choice only: one per option, sent as its criterion; empty → the option name
 
 
 @dataclass(frozen=True)
@@ -70,14 +85,15 @@ class NullClient:
         return None
 
 
-class ClefClient:
-    """Clef over HTTP, sharing one keep-alive connection pool across calls (a TLS handshake per request
-    would use up most of the deadline)."""
+class HttpDecisionClient:
+    """A decision model over HTTP (Clef on Cloudflare, or Jev on TypeSafe: same wire format), sharing one
+    keep-alive connection pool across calls (a TLS handshake per request would use up most of the deadline)."""
 
-    def __init__(self, url: str, api_key: str, model: str, deadline_ms: int,
+    def __init__(self, url: str, api_key: str, model: str, deadline_ms: int, host: str,
                  failures_to_open: int = 3, cooldown_s: float = 30.0):
         self._url = url
         self._model = model
+        self._host = host  # names the span: "decision · <model> (<host>)"
         self._deadline_s = deadline_ms / 1000
         self._failures_to_open = failures_to_open
         self._cooldown_s = cooldown_s
@@ -89,6 +105,7 @@ class ClefClient:
         # spends ~100 ms of its deadline on a new TLS handshake, so one miss causes the next.
         self._http = httpx.AsyncClient(
             headers={"Authorization": f"Bearer {api_key}"},
+            verify=_tls_context(),
             timeout=5.0,
             limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=120),
         )
@@ -124,10 +141,10 @@ class ClefClient:
         return answers
 
     async def _post(self, state: dict[str, Any], questions: list[Question], warm_up: bool = False) -> dict[str, Answer]:
-        """One Clef request, traced from send to finish. The span stays open past the deadline, so a late
+        """One decision-model request, traced from send to finish. The span stays open past the deadline, so a late
         request shows its real length on the timeline. A warm-up has no deadline."""
         deadline_ms = self._deadline_s * 1000
-        span = tracer.start_span("decision · warm-up" if warm_up else f"decision · {self._model} (cloudflare)", attributes={
+        span = tracer.start_span("decision · warm-up" if warm_up else f"decision · {self._model} ({self._host})", attributes={
             SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.UNKNOWN.value,
             "decision.connection": "reused",
             **({} if warm_up else {"decision.deadline_ms": deadline_ms}),
@@ -146,7 +163,11 @@ class ClefClient:
                                          extensions={"trace": on_trace})
             span.set_attribute("http.status_code", resp.status_code)
             resp.raise_for_status()
-            answers = _from_response(resp.json(), questions)
+            body = resp.json()
+            version = body.get("model") or (body.get("result") or {}).get("model")
+            if isinstance(version, str):  # the version that answered (Jev: "jev-latest" resolves to e.g. "jev-1.14.0")
+                span.set_attribute("decision.model_version", version)
+            answers = _from_response(body, questions)
             span.add_event("response complete")
             span.set_status(Status(StatusCode.OK))
         except Exception as exc:
@@ -177,14 +198,16 @@ class ClefClient:
 
 
 # ── wire format ─────────────────────────────────────────────────────────────
-# Workers AI @cf/cloudflare/clef-flash (developers.cloudflare.com/workers-ai/models/clef-flash/).
+# Workers AI @cf/cloudflare/clef-flash (developers.cloudflare.com/workers-ai/models/clef-flash/) and TypeSafe Jev
+# (docs.typesafe.ai/introduction/quickstart) use the same format; only Workers AI wraps it in "result".
 # Nothing else depends on it.
 
 def _to_question(q: Question) -> dict[str, Any]:
     if q.kind == "yes_no":
         return {"type": "noul", "instructions": q.text}
     if q.kind == "choice":  # criteria: option -> description
-        return {"type": "choice", "instructions": q.text, "criteria": {o: o.replace("_", " ") for o in q.options}}
+        descriptions = q.descriptions or tuple(o.replace("_", " ") for o in q.options)
+        return {"type": "choice", "instructions": q.text, "criteria": dict(zip(q.options, descriptions))}
     return {"type": "score", "instructions": q.text, "criteria": list(q.options)}  # levels, lowest first
 
 
@@ -206,9 +229,12 @@ def _from_response(body: dict[str, Any], questions: list[Question]) -> dict[str,
     return {q.id: _to_answer(raw[q.id]) for q in questions if q.id in raw}
 
 
+_HOSTS = {"clef": "cloudflare", "jev": "typesafe"}
+
+
 def build_client(provider: str, url: str = "", api_key: str = "", model: str = "", deadline_ms: int = 120) -> DecisionClient:
-    if provider == "clef":
+    if provider in _HOSTS:
         if not url:
-            raise ValueError("decision_provider=clef needs decision_url")
-        return ClefClient(url, api_key, model, deadline_ms)
+            raise ValueError(f"decision_provider={provider} needs a URL")
+        return HttpDecisionClient(url, api_key, model, deadline_ms, host=_HOSTS[provider])
     return NullClient()

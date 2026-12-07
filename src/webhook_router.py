@@ -1,7 +1,9 @@
 from __future__ import annotations
+import hashlib
 import json
 import logging
 from dataclasses import asdict
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from twilio.request_validator import RequestValidator
@@ -43,10 +45,16 @@ async def rule_execution(
 def _verify_signature(url: str, body: bytes, signature: str | None) -> bool:
     if not signature:
         return False
-    # Twilio JSON webhooks: URL carries ?bodySHA256=<hex>. The SDK only
-    # takes the body-hash branch when the 2nd arg is a str — pass decoded body.
     try:
-        return _validator.validate(url, body.decode("utf-8"), signature)
+        query = parse_qs(urlparse(url).query)
+        expected_hash = query.get("bodySHA256", [None])[0]
+        if expected_hash is not None:
+            if hashlib.sha256(body).hexdigest() != expected_hash:
+                return False
+            return _validator.validate(url, {}, signature)
+        # form-encoded webhook
+        params = dict(parse_qsl(body.decode("utf-8")))
+        return _validator.validate(url, params, signature)
     except Exception:
         logger.exception("signature validator raised")
         return False

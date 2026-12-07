@@ -32,18 +32,27 @@ class AppConfig(BaseSettings):
     tts_language: str = "en-US"
     transcription_provider: str = "Deepgram"
     transcription_language: str = "en-US"
-    speechModel: str = "flux"
-    interrupt_sensitivity: str = ""  # ConversationRelay interruptSensitivity; unset = Twilio default
+    speechModel: str = "flux"  # Deepgram Flux decides when the caller's turn has ended, so pauses don't split it
+
+    # How ConversationRelay takes turns (src/twilio/call_controller.py). Empty = Twilio's default.
+    turn_detection: bool = False  # Twilio's turn model; Twilio ignores it with Flux, which has its own
+    eot_threshold: str = ""  # 0.5–0.9: how sure the turn model must be that the caller finished (Twilio: 0.8)
+    speech_timeout: str = ""  # ms (600–5000) or "auto"; with Flux, the longest silence before the turn ends (3000)
+    ignore_backchannel: bool = False  # true: "yeah", "uh-huh", "okay" don't interrupt the agent (Twilio: false)
+    echo_prompt_filtering: bool = True  # the agent's own voice picked up by the caller's mic isn't transcribed
 
     # Turn controller (src/orchestration/turn_controller.py)
-    decision_provider: str = "none"  # "none" = no decision model (defaults everywhere) | "clef"
-    decision_url: str = ""
+    decision_provider: str = "none"  # "none" = no decision model (defaults everywhere) | "clef" | "jev"
+    decision_url: str = ""  # Clef (Cloudflare Workers AI)
     decision_api_key: str = ""
     decision_model: str = "clef-flash"
+    jev_url: str = "https://api.typesafe.ai/v1/systemone"  # Jev (TypeSafe)
+    jev_api_key: str = ""
+    jev_model: str = "jev-latest"
     decision_deadline_ms: int = 120
     decision_threshold: float = 0.8
     opener_last: bool = False  # True: opener plays as its own utterance; False: the reply flows on from it
-    hold_ms: int = 800
+    hold_ms: int = 400
     interrupt_recovery_ms: int = 3000
     silence_ms: int = 5000
     still_checking_ms: int = 2500

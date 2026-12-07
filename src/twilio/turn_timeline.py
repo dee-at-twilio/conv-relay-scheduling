@@ -146,6 +146,10 @@ class VoiceTurn:
             self._sent_chunks += 1
         if last:
             self._sent_last = True
+        if token and self._interrupted and not self.ended:
+            # Text after an interrupt (the answer after a cut-off opener): more audio is coming, so wait for it
+            self._interrupted = False
+            self.span.add_event("text sent after interrupt")
         if not token or self._first_speech_ns or self.ended:
             return
         self._first_speech_ns = time.time_ns()

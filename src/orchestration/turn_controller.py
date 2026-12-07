@@ -7,17 +7,18 @@ caller's words, and the main LLM (conversation_graph) only understands and words
   T1  final prompt → one decision-model request with a hard deadline
   T2  utterance looks incomplete → hold briefly and merge with the next prompt
   T3  backchannel ("okay", "mm-hm") while the agent holds the floor → drop it; if the agent was cut off, replay
-  T4  unclear answer → repair ladder: read back → two choices → keypad → hand off
-  T5  turn needs a lookup or booking change → opener before the main model starts; "human" → hand off
-  T6  model starts a tool call before saying anything → opener (graph calls TurnHooks.tool_round_opener)
-  T7  no audio for a while mid-turn → one "still checking" line
+  T4  vague answer → repair ladder: read back → two choices → keypad → hand off; misheard transcript → check the
+      best guess, then ask to repeat (noisy line), then offer a person. The turn always still reaches the main model
+  T5  turn needs a lookup or booking change → acknowledgement before the main model starts; "human" → hand off
+  T6  model starts a tool call before saying anything itself → opener of T5's kind (TurnHooks.tool_round_opener)
+  T7  dead air mid-turn (agent audio off, nothing waiting to play) for a while → one "still checking" line
   T8  new prompt while the running turn hasn't spoken or used a tool → cancel it, merge, restart
   T9  new prompt while the running turn has committed → queue it, run it after
   T10 interrupt → history keeps only what the caller heard
   T11 no prompt within the recovery window after an interrupt → replay the cut-off sentence
   T12 agent audio finished → run after-speaking work (SMS, hand-off, hang-up), start the silence timer
   T13 silence → re-ask, nudge, then say goodbye and end the call
-  T14 booking tools are refused until the caller has confirmed
+  T14 booking tools are refused until the caller has confirmed (a misheard "yes" doesn't count)
   T15 send_sms runs after the agent finishes speaking
   T16 max rounds / hand-off → end the session with handoff data (call_controller enqueues to Flex)
 
@@ -65,6 +66,8 @@ class _Turn:
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     committed: bool = False  # has spoken or started a tool: can no longer be cancelled and merged
+    round_spoke: bool = False  # the LLM round now running has sent text (earlier rounds' audio doesn't count)
+    opener_kind: str | None = None  # what the decision model said the turn needs (T5); picks the tool opener (T6)
     opener_used: bool = False
     still_checked: bool = False
     heard: str | None = None  # set by an interrupt (T10)
@@ -86,7 +89,7 @@ class _TurnSender:
     async def speak(self, token: str, last: bool = False, **kwargs: Any) -> None:
         await self._c._sender.speak(token, last=last, **kwargs)
         if token:
-            self._c._turn_spoke(self._turn)
+            self._c._turn_spoke(self._turn, token)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._c._sender, name)
@@ -95,13 +98,20 @@ class _TurnSender:
 class _Hooks:
     """conversation_graph.TurnHooks for one controlled turn."""
 
-    def __init__(self, controller: TurnController, turn: _Turn, directive: str | None):
+    def __init__(self, controller: TurnController, turn: _Turn, directive: str | None, cut_off_note: str | None):
         self._c, self._turn = controller, turn
-        self.directive = directive
+        self.directive, self.cut_off_note = directive, cut_off_note
         self.opener_last = controller._s.opener_last
 
     def tool_round_opener(self) -> str | None:  # T6
-        return self._c._opener(self._turn, "tool")
+        return self._c._opener(self._turn, self._turn.opener_kind or "tool")
+
+    def round_starting(self) -> None:
+        self._c._round_starting(self._turn)
+
+    def turn_finishing(self) -> None:
+        if self._turn.heard is not None:  # while the turn span is still open, so its attributes are kept (T10)
+            self._c._apply_heard(self._turn)
 
     async def gate_tool(self, name: str, args: dict) -> ToolResult | None:
         return self._c._gate_tool(self._turn, name, args)
@@ -133,9 +143,9 @@ class TurnController:
         self._active: _Turn | None = None
         self._last: _Turn | None = None  # most recent turn that spoke (interrupt target once it's done)
         self._held: tuple[str, Any, policy.TurnDecision] | None = None
-        self._queued: tuple[str, Any] | None = None
+        self._queued: tuple[str, Any, policy.TurnDecision | None] | None = None  # decision None: ask again (merged)
         self._pending_prompts = 0
-        self._cut_off: tuple[str, str] | None = None  # (agent message, part heard) awaiting replay
+        self._cut_off: tuple[str, str] | None = None  # (agent message, part heard): for the next turn's note or T11
         self._after_speaking: list[Callable[[], Awaitable[Any]]] = []
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -143,7 +153,8 @@ class TurnController:
         self._used_phrases: set[str] = set()
         self._agent_speaking = False
         self._caller_speaking = False
-        self._unclear_streak = 0
+        self._vague_streak = 0
+        self._misheard_streak = 0
         self._silence_count = 0
         self._caller_confirmed: bool | None = None
         self._digits: list[str] = []
@@ -168,6 +179,11 @@ class TurnController:
         # Interrupts only come while agent audio plays. If the running turn hasn't spoken, that audio was the
         # previous turn's: leave the running turn alone (the caller's next prompt merges into it, T8).
         active = self._active if self._active and self._active.committed else None
+        if active and not active.round_spoke:
+            # The audio cut off came from an earlier round of this turn (usually the opener, while a tool ran).
+            # The round now running hasn't said anything yet, and its answer still needs saying.
+            self._resume_after_cut_off(active, utterance or "")
+            return
         if active:
             active.interrupted.set()
         target = active or self._last
@@ -184,9 +200,12 @@ class TurnController:
             self._agent_speaking = on
             if on:
                 self._cancel_timer("silence")
+                self._cancel_timer("still_checking")  # T7: audio playing is not dead air
             elif self._active is None:  # T12
                 self._flush_after_speaking()
                 self._maybe_start_silence()
+            else:
+                self._start_still_checking()
         elif name == "clientSpeaking":
             self._caller_speaking = on
             if on:
@@ -210,45 +229,46 @@ class TurnController:
 
     # ── prompt routing ──────────────────────────────────────────────────────
 
-    def _dispatch(self, text: str, voice: Any) -> None:
+    def _dispatch(self, text: str, voice: Any, decision: policy.TurnDecision | None = None) -> None:
         if self._ended:
             voice.end("call ended")
             return
         self._pending_prompts += 1
-        self._spawn(self._handle_prompt(text, voice))
+        self._spawn(self._handle_prompt(text, voice, decision))
 
-    async def _handle_prompt(self, text: str, voice: Any) -> None:
+    async def _handle_prompt(self, text: str, voice: Any, decision: policy.TurnDecision | None) -> None:
         try:
             async with self._lock:
-                await self._route(text, voice)
+                await self._route(text, voice, decision)
         finally:
             self._pending_prompts -= 1
             self._maybe_start_silence()
 
-    async def _route(self, text: str, voice: Any) -> None:
+    async def _route(self, text: str, voice: Any, decision: policy.TurnDecision | None = None) -> None:
+        """`decision`: already asked for this exact text (a queued prompt), so don't ask again."""
         allow_hold = True
         if self._held:  # T2: this prompt continues a held fragment
             held_text, held_voice, _ = self._held
             self._held = None
             self._cancel_timer("hold")
             held_voice.end("merged into next prompt")
-            text, allow_hold = f"{held_text} {text}", False
+            text, allow_hold, decision = f"{held_text} {text}", False, None
             voice.span.set_attribute("turn.merged_text", text)
 
-        decision = await self._decide(text, voice)
+        if decision is None:
+            decision = await self._decide(text, voice)
         active = self._active if self._active and not self._active.task.done() else None
 
-        if decision.response == "backchannel" and (active or self._cut_off):  # T3
+        # T3: an "okay" while a turn is still working on its answer. After a cut-off it's a reply to being cut off,
+        # so it goes to the main model with the cut-off note instead.
+        if decision.response == "backchannel" and active and active.heard is None and not self._cut_off:
             self._note(voice, "dropped_backchannel")
             voice.end("dropped: backchannel")
-            if self._cut_off and not active:
-                await self._replay()
             return
-        self._cut_off = None  # the caller has taken the floor
 
         if active:
             if active.committed:  # T9
-                self._queue(text, voice)
+                self._queue(text, voice, decision)
                 return
             await self._cancel(active)  # T8
             text = f"{active.text} {text}"
@@ -270,20 +290,20 @@ class TurnController:
             self._held = None
             await self._begin(text, voice, decision)
 
-    def _queue(self, text: str, voice: Any) -> None:
+    def _queue(self, text: str, voice: Any, decision: policy.TurnDecision) -> None:
         if self._queued:
-            queued_text, queued_voice = self._queued
+            queued_text, queued_voice, _ = self._queued
             queued_voice.end("merged into next prompt")
-            text = f"{queued_text} {text}"
+            text, decision = f"{queued_text} {text}", None  # the answer was about the last part only: ask again
             voice.span.set_attribute("turn.merged_text", text)
-        self._queued = (text, voice)
+        self._queued = (text, voice, decision)
         self._note(voice, "queued")
 
     async def _cancel(self, turn: _Turn) -> None:
+        turn.voice.span.set_attribute("turn.cancelled_for_merge", True)  # before cancelling: that ends the span
         turn.task.cancel()
         await asyncio.gather(turn.task, return_exceptions=True)
         del self._state.messages[turn.history_start:]  # it only added the caller's words, which get merged
-        turn.voice.span.set_attribute("turn.cancelled_for_merge", True)
 
     async def _decide(self, text: str, voice: Any) -> policy.TurnDecision:
         started = time.perf_counter()
@@ -304,10 +324,21 @@ class TurnController:
 
     async def _begin(self, text: str, voice: Any, decision: policy.TurnDecision) -> None:
         self._cancel_timer("silence")
-        self._unclear_streak = policy.next_unclear_streak(self._unclear_streak, decision.response)  # T4
+        cut_off_note = self._take_cut_off_note()  # the caller has taken the floor: nothing left to replay (T11)
+        if cut_off_note:
+            voice.span.set_attribute("controller.cut_off_note", cut_off_note)
+        self._vague_streak = policy.next_streak(self._vague_streak, decision.clarity, "vague")  # T4
+        self._misheard_streak = policy.next_streak(self._misheard_streak, decision.clarity, "misheard")
         self._caller_confirmed = decision.confirmed
-        step = policy.repair_step(self._unclear_streak)
-        voice.span.set_attributes({"controller.unclear_streak": self._unclear_streak, "controller.repair_step": step or "none"})
+        step = policy.repair_step(self._vague_streak)
+        # A misheard turn gets the misheard check instead of the vague ladder's step (only one directive per turn)
+        misheard = policy.misheard_step(self._misheard_streak) if decision.clarity == "misheard" else None
+        directive = phrases.MISHEARD_DIRECTIVES[misheard] if misheard else phrases.REPAIR_DIRECTIVES.get(step)
+        voice.span.set_attributes({
+            "controller.vague_streak": self._vague_streak,
+            "controller.misheard_streak": self._misheard_streak,
+            "controller.repair_step": f"misheard_{misheard}" if misheard else step or "none",
+        })
 
         if decision.wants_human or step == "handoff":  # T5 / end of the repair ladder → T16
             reason = "caller_asked" if decision.wants_human else "not_understood"
@@ -318,21 +349,29 @@ class TurnController:
             self._after_speaking.append(lambda: self._end_session({"reason": reason}))
             return
 
-        turn = _Turn(text, voice, len(self._state.messages))
-        preamble = self._opener(turn, decision.opener_kind) if decision.opener_kind else None  # T5
+        turn = _Turn(text, voice, len(self._state.messages), opener_kind=decision.opener_kind)
+        # T5: acknowledge at once; the lookup itself is announced only if the model calls a tool (T6)
+        preamble = self._acknowledgement() if decision.opener_kind else None
         if preamble:
             self._note(voice, "opener")
-        hooks = _Hooks(self, turn, phrases.REPAIR_DIRECTIVES.get(step))
+        hooks = _Hooks(self, turn, directive, cut_off_note)
         self._active = turn
         turn.task = self._spawn(self._run_turn(
             self._state, text, _TurnSender(self, turn), turn.interrupted, voice, hooks=hooks, preamble=preamble,
         ))
         turn.task.add_done_callback(lambda _: self._turn_done(turn))
-        self._set_timer("still_checking", self._s.still_checking_s, lambda: self._spawn(self._still_checking(turn)))
+        self._start_still_checking()
 
-    def _turn_spoke(self, turn: _Turn) -> None:
-        turn.committed = True
-        if self._active is turn and not turn.still_checked:  # T7 counts silence from the last word sent
+    def _turn_spoke(self, turn: _Turn, token: str) -> None:
+        turn.committed = turn.round_spoke = True
+        if token.strip():  # T7: text is on its way to the caller, so no dead air until it has played
+            self._cancel_timer("still_checking")
+
+    def _start_still_checking(self) -> None:
+        """T7 counts dead air only: agent audio off and nothing sent that is still waiting to play. Started when a
+        turn begins and whenever agent audio stops; stopped by agent audio starting or by new text."""
+        turn = self._active
+        if turn and not turn.still_checked and not turn.task.done() and not self._agent_speaking:
             self._set_timer("still_checking", self._s.still_checking_s, lambda: self._spawn(self._still_checking(turn)))
 
     def _turn_done(self, turn: _Turn) -> None:
@@ -344,13 +383,20 @@ class TurnController:
         if turn.voice.sent_text:
             self._last = turn
         if self._queued:  # T9
-            text, voice = self._queued
+            text, voice, decision = self._queued
             self._queued = None
-            self._dispatch(text, voice)
+            self._dispatch(text, voice, decision)
         elif not turn.voice.sent_text or (turn.voice.fully_played and not self._agent_speaking):
             # No audio is coming for this turn, so no "agent stopped speaking" event will trigger T12
             self._flush_after_speaking()
             self._maybe_start_silence()
+
+    def _acknowledgement(self) -> str | None:
+        """T5. Doesn't use up the turn's opener, so a tool call can still announce the lookup (T6)."""
+        phrase = policy.pick(phrases.ACKNOWLEDGEMENTS, self._used_phrases)
+        if phrase:
+            self._used_phrases.add(phrase)
+        return phrase
 
     def _opener(self, turn: _Turn, kind: str) -> str | None:
         if turn.opener_used:
@@ -405,6 +451,38 @@ class TurnController:
             del msgs[idx]
         self._cut_off = (full, heard)
         turn.voice.span.set_attribute("turn.history_heard_only", heard)
+
+    def _round_starting(self, turn: _Turn) -> None:
+        """Before each LLM request of a turn. An interrupt during an earlier round cut off that round's audio
+        only; this round's answer hasn't been said yet, so it must not stop on that interrupt."""
+        turn.round_spoke = False
+        if turn.interrupted.is_set():
+            turn.interrupted.clear()
+            self._resume_after_cut_off(turn, turn.heard)
+
+    def _resume_after_cut_off(self, turn: _Turn, heard: str | None) -> None:
+        """Earlier audio of a running turn was cut off, but the turn goes on to speak. History keeps only what
+        was heard of it (T10); there's nothing to replay (T11), and a later interrupt is about the new audio."""
+        if heard is not None:
+            turn.heard = heard
+            self._apply_heard(turn)
+        turn.heard, turn.heard_applied = None, False
+        self._cut_off = None
+        self._cancel_timer("interrupt_recovery")
+
+    def _take_cut_off_note(self) -> str | None:
+        """What the caller heard and missed of the reply they cut off, for their next turn only (T10)."""
+        if not self._cut_off:
+            return None
+        full, heard = self._cut_off
+        self._cut_off = None
+        self._cancel_timer("interrupt_recovery")
+        unheard = policy.unheard_part(full, heard)
+        if not unheard:
+            return None
+        if not heard:
+            return phrases.CUT_OFF_NOTE_NOTHING_HEARD.format(unheard=unheard)
+        return phrases.CUT_OFF_NOTE.format(heard=heard, unheard=unheard)
 
     async def _recover(self) -> None:
         if self._cut_off and self._idle():

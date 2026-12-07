@@ -30,11 +30,18 @@ class TurnHooks:
     """How a turn controller steers one turn. The defaults give plain, unsteered behaviour."""
 
     directive: str | None = None  # extra system instruction for this turn only
+    cut_off_note: str | None = None  # what the caller cut off; placed before their words, in the order things happened
     opener_last: bool = False     # send openers as a complete utterance (True) or let the reply flow on (False)
 
     def tool_round_opener(self) -> str | None:
         """Called when the model starts a tool call before saying anything this turn."""
         return None
+
+    def round_starting(self) -> None:
+        """Called before each LLM request."""
+
+    def turn_finishing(self) -> None:
+        """Called once the turn has sent all its text, before its span can end."""
 
     async def gate_tool(self, name: str, args: dict) -> ToolResult | None:
         """Return a result to use instead of running the tool, or None to run it."""
@@ -44,15 +51,19 @@ class TurnHooks:
         return "I'm sorry, I wasn't able to complete that. Let me transfer you to someone who can help."
 
 
-def _build_messages(state: SessionState) -> list[dict]:
+def _build_messages(state: SessionState, note: str | None = None,
+                    before: ConversationMessage | None = None) -> list[dict]:
     """
     OpenAI requires every assistant tool_call to be answered by a tool message directly after it.
     Overlapping turns can interleave other messages into the shared history, or read it while a tool
     is still running, so tool results are re-attached to their call and unanswered calls are left out.
+    `note` is added as a system message directly before the `before` message.
     """
     results = {m.tool_call_id: m.content or "" for m in state.messages if m.role == "tool" and m.tool_call_id}
     messages = [{"role": "system", "content": build_system_prompt(state.language)}]
     for m in state.messages:
+        if note and m is before:
+            messages.append({"role": "system", "content": note})
         if m.role == "assistant" and m.content and m.content.startswith('{"tool_calls":'):
             answered = [tc for tc in json.loads(m.content)["tool_calls"] if tc["id"] in results]
             if not answered:
@@ -78,10 +89,11 @@ async def process_turn(
     """`preamble`: an opener to speak and record before the first LLM request, so the model continues from it."""
     # The turn span is owned by TurnTimeline (it outlives processing until the agent stops speaking);
     # make it current here so llm and tool spans nest under it.
+    hooks = hooks or TurnHooks()
     with trace.use_span(turn.span, end_on_exit=False):
         turn.processing_started(len(state.messages))
         try:
-            await _run_turn(state, user_text, sender, interrupted, turn, hooks or TurnHooks(), preamble)
+            await _run_turn(state, user_text, sender, interrupted, turn, hooks, preamble)
             if turn.sent_text:
                 turn.span.set_attribute(SpanAttributes.OUTPUT_VALUE, turn.sent_text)
         except Exception as exc:
@@ -94,6 +106,7 @@ async def process_turn(
             except Exception:
                 logger.exception("could not send apology callSid=%s", state.call_sid)
         finally:
+            hooks.turn_finishing()
             turn.processing_finished(len(state.messages))
 
 
@@ -117,14 +130,17 @@ async def _run_turn(
     hooks: TurnHooks,
     preamble: str | None,
 ) -> None:
-    _add(state, turn, ConversationMessage(role="user", content=user_text))
+    caller_words = ConversationMessage(role="user", content=user_text)
+    _add(state, turn, caller_words)
     if preamble:
         await _say(sender, turn, preamble + " ", last=hooks.opener_last)
         _add(state, turn, ConversationMessage(role="assistant", content=preamble))
     tools = tool_registry.get_openai_schema()
+    spoke = False  # the model (or a tool opener) has said something this turn; the preamble doesn't count
 
     for round_num in range(_MAX_TOOL_ROUNDS):
-        messages = _build_messages(state)
+        hooks.round_starting()  # an interrupt of earlier audio (the opener) mustn't stop this round's answer
+        messages = _build_messages(state, hooks.cut_off_note, before=caller_words)
         if hooks.directive:
             messages.append({"role": "system", "content": hooks.directive})
         turn.llm_round(round_num, len(state.messages))
@@ -138,6 +154,7 @@ async def _run_turn(
                 if isinstance(event, TextToken):
                     reply_tokens.append(event.content)
                     sentence_buf.append(event.content)
+                    spoke = True
                     await _say(sender, turn, event.content, last=False)
                     joined = "".join(sentence_buf)
                     if any(joined.rstrip().endswith(p) for p in _SENTENCE_ENDS):
@@ -146,10 +163,12 @@ async def _run_turn(
                             event_bus.publish(TranscriptEvent(call_sid=state.call_sid, role="assistant", text=sentence))
                         sentence_buf = []
                 elif isinstance(event, ToolCallStart):
-                    # The model is going quiet to call a tool; cover the gap if nothing has been said yet
-                    if not reply_tokens and not turn.sent_text:
+                    # The model is going quiet to call a tool; say so, unless it has already said something.
+                    # An acknowledgement preamble ("Got it.") doesn't count: it didn't promise a lookup.
+                    if not spoke:
                         opener = hooks.tool_round_opener()
                         if opener:
+                            spoke = True
                             await _say(sender, turn, opener + " ", last=hooks.opener_last)
                             reply_tokens.append(opener)
                 elif isinstance(event, ToolCallEvent):

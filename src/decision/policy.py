@@ -19,14 +19,28 @@ TURN_NEED = Question(
 )
 RESPONSE = Question(
     "response", "choice", "How does the caller's message respond to the agent's last message?",
-    ("answered", "confirmed", "declined", "asked_something_else", "unclear", "backchannel", "no_question_pending"),
+    ("answered", "confirmed", "declined", "asked_something_else", "backchannel", "no_question_pending"),
 )
-HOT_PATH = [COMPLETE, TURN_NEED, RESPONSE]
+# Transcription goes wrong (background noise) and ConversationRelay gives no confidence, so whether the text makes
+# sense in context is the only judge. Missing words don't matter if the meaning survives: that's "clear".
+CLARITY = Question(
+    "clarity", "choice", "Can the agent act on the caller's message, given what the agent last said?",
+    ("clear", "vague", "misheard"),
+    (
+        "The message makes sense and the agent can act on it, even if it is unexpected, off-topic, "
+        "or missing a few words.",
+        "Real, sensible words, but it isn't clear what the caller wants or which option they mean, "
+        "e.g. 'I don't know, maybe', 'whichever'.",
+        "Looks like a speech-recognition error: words that don't fit what the agent just said "
+        "(e.g. 'Tuesday at the bar' after 'What time suits you?'), a fragment whose meaning can't be "
+        "worked out, or nonsense.",
+    ),
+)
+HOT_PATH = [COMPLETE, TURN_NEED, RESPONSE, CLARITY]
 
 OPENER_KINDS = {"lookup", "availability", "change_booking"}
 CONFIRM_TOOLS = {"schedule_appointment", "reschedule_appointment", "cancel_appointment"}
 AFTER_SPEAKING_TOOLS = {"send_sms"}
-_RESETS_STREAK = {"answered", "confirmed", "declined", "asked_something_else", "no_question_pending"}
 
 
 def build_state(agent_last: str, caller: str) -> dict[str, Any]:
@@ -41,9 +55,12 @@ class TurnDecision:
     opener_kind: str | None = None
     wants_human: bool = False
     response: str | None = None      # None: unknown or below threshold
+    clarity: str | None = None       # clear | vague | misheard; None: unknown or below threshold
 
     @property
     def confirmed(self) -> bool | None:
+        if self.clarity == "misheard":  # T14: a "yes" that may be a transcription error confirms nothing
+            return False
         return None if self.response is None else self.response == "confirmed"
 
 
@@ -62,20 +79,30 @@ def decide(answers: dict[str, Answer] | None, threshold: float) -> TurnDecision:
         opener_kind=need if need in OPENER_KINDS else None,
         wants_human=need == "human",
         response=sure("response"),
+        clarity=sure("clarity"),
     )
 
 
-def next_unclear_streak(streak: int, response: str | None) -> int:
-    if response == "unclear":
+def next_streak(streak: int, clarity: str | None, counted: str) -> int:
+    """Consecutive `counted` ("vague" or "misheard") answers. Only a confident "clear" resets the count;
+    unknown or the other label is no evidence either way."""
+    if clarity == counted:
         return streak + 1
-    return 0 if response in _RESETS_STREAK else streak  # unknown / backchannel: no evidence either way
+    return 0 if clarity == "clear" else streak
 
 
-def repair_step(unclear_streak: int) -> str | None:
-    """None: normal turn. Otherwise a key of phrases.REPAIR_DIRECTIVES, or "handoff"."""
-    if unclear_streak >= 5:
+def repair_step(vague_streak: int) -> str | None:
+    """T4. None: normal turn. Otherwise a key of phrases.REPAIR_DIRECTIVES, or "handoff"."""
+    if vague_streak >= 5:
         return "handoff"
-    return {2: "readback", 3: "choices", 4: "keypad"}.get(unclear_streak)
+    return {2: "readback", 3: "choices", 4: "keypad"}.get(vague_streak)
+
+
+def misheard_step(misheard_streak: int) -> str | None:
+    """Acts from the first misheard turn: acting on a wrong transcript is the risk. A key of phrases.MISHEARD_DIRECTIVES."""
+    if misheard_streak <= 0:
+        return None
+    return {1: "check", 2: "noisy"}.get(misheard_streak, "offer_person")
 
 
 def silence_step(silence_count: int) -> str:
@@ -107,6 +134,21 @@ def heard_part(full: str, utterance: str | None) -> str:
         return u
     i = u.find(f[:20])
     return u[i:] if i >= 0 else ""
+
+
+_WORD = re.compile(r"[A-Za-z0-9']+")
+
+
+def unheard_part(full: str, heard: str) -> str:
+    """The rest of `full` after the part the caller heard. Counts words rather than matching characters, because
+    Twilio's utteranceUntilInterrupt can differ in spacing and punctuation ("10:00 AM.If you")."""
+    remaining = len(_WORD.findall(heard))
+    tokens = full.split()
+    for i, token in enumerate(tokens):
+        if remaining <= 0:
+            return " ".join(tokens[i:])
+        remaining -= len(_WORD.findall(token))
+    return ""
 
 
 def replay_text(full: str, heard: str) -> str:
