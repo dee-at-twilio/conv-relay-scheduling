@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime
 
 from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from opentelemetry import trace
@@ -33,6 +34,12 @@ class TurnHooks:
     cut_off_note: str | None = None  # what the caller cut off; placed before their words, in the order things happened
     opener_last: bool = False     # send openers as a complete utterance (True) or let the reply flow on (False)
 
+    async def first_output(self) -> str | None:
+        """Awaited alongside the first LLM request; the model's first output (text or tool call) waits for it.
+        None: go ahead. "restart": run that round again (with the directive just set). "stop": end the turn
+        (the hook has said what's needed)."""
+        return None
+
     def tool_round_opener(self) -> str | None:
         """Called when the model starts a tool call before saying anything this turn."""
         return None
@@ -60,7 +67,7 @@ def _build_messages(state: SessionState, note: str | None = None,
     `note` is added as a system message directly before the `before` message.
     """
     results = {m.tool_call_id: m.content or "" for m in state.messages if m.role == "tool" and m.tool_call_id}
-    messages = [{"role": "system", "content": build_system_prompt(state.language)}]
+    messages = [{"role": "system", "content": build_system_prompt(state.language, state.caller_context)}]
     for m in state.messages:
         if note and m is before:
             messages.append({"role": "system", "content": note})
@@ -77,6 +84,51 @@ def _build_messages(state: SessionState, note: str | None = None,
     return messages
 
 
+async def _run_traced_tool(name: str, state: SessionState) -> ToolResult:
+    with tracer.start_as_current_span(f"tool: {name}", attributes={
+        SpanAttributes.OPENINFERENCE_SPAN_KIND: OpenInferenceSpanKindValues.TOOL.value,
+        SpanAttributes.TOOL_NAME: name,
+        SpanAttributes.INPUT_VALUE: "{}",
+        SpanAttributes.INPUT_MIME_TYPE: "application/json",
+        "tool.at_call_start": True,
+    }) as span:
+        result = await tool_registry.run(name, {}, state)
+        span.set_attribute(SpanAttributes.OUTPUT_VALUE, json.dumps(result.model_dump()))
+        span.set_attribute(SpanAttributes.OUTPUT_MIME_TYPE, "application/json")
+        span.set_attribute("tool.success", result.success)
+        if not result.success:
+            span.set_status(Status(StatusCode.ERROR, result.error or "tool failed"))
+        return result
+
+
+def _spoken_time(iso: str) -> str:
+    dt = datetime.fromisoformat(iso)
+    return f"{dt:%A}, {dt:%B} {dt.day} at {dt:%I:%M %p}".replace(" 0", " ")
+
+
+async def load_caller_context(state: SessionState) -> None:
+    """Look the caller up while the greeting plays, through the same tools the model uses (so state.patient_id and
+    patient_name are set as usual), and keep a plain-language summary for the system prompt. On a tool error the
+    summary is left out and the model looks the caller up itself, as before."""
+    patient = await _run_traced_tool("lookup_patient", state)
+    if not patient.success:
+        if (patient.error or "").startswith("Patient not found"):
+            state.caller_context = ("- No patient record matches the caller's phone number. Ask for their name, "
+                                    "then call register_patient.")
+        return
+    appointments = await _run_traced_tool("get_patient_appointments", state)
+    if not appointments.success:
+        return
+    lines = [f"- The caller is {state.patient_name}, a registered patient (found from their phone number)."]
+    booked = appointments.data.get("appointments", [])
+    if not booked:
+        lines.append("- They have no booked appointments.")
+    for a in booked:
+        lines.append(f"- Appointment with {a['provider_name']} on {_spoken_time(a['start'])}, {a['status']} "
+                     f"(appointment_id {a['appointment_id']}, provider_id {a['provider_id']}).")
+    state.caller_context = "\n".join(lines)
+
+
 async def process_turn(
     state: SessionState,
     user_text: str,
@@ -84,16 +136,14 @@ async def process_turn(
     interrupted: asyncio.Event,
     turn: VoiceTurn,
     hooks: TurnHooks | None = None,
-    preamble: str | None = None,
 ) -> None:
-    """`preamble`: an opener to speak and record before the first LLM request, so the model continues from it."""
     # The turn span is owned by TurnTimeline (it outlives processing until the agent stops speaking);
     # make it current here so llm and tool spans nest under it.
     hooks = hooks or TurnHooks()
     with trace.use_span(turn.span, end_on_exit=False):
         turn.processing_started(len(state.messages))
         try:
-            await _run_turn(state, user_text, sender, interrupted, turn, hooks, preamble)
+            await _run_turn(state, user_text, sender, interrupted, turn, hooks)
             if turn.sent_text:
                 turn.span.set_attribute(SpanAttributes.OUTPUT_VALUE, turn.sent_text)
         except Exception as exc:
@@ -121,6 +171,32 @@ async def _say(sender: ConversationRelaySender, turn: VoiceTurn, text: str, last
     turn.text_sent(text, last)
 
 
+_END = object()
+
+
+async def _gate(hooks: TurnHooks, events) -> tuple[str | None, object]:
+    """Run hooks.first_output() while the model's first output is on its way, and hold that output until it
+    returns. Returns (action, first event). With an action the first event is dropped: the caller closes the stream."""
+    gate = asyncio.ensure_future(hooks.first_output())
+    first = asyncio.ensure_future(anext(events, _END))
+    try:
+        await asyncio.wait({gate, first}, return_when=asyncio.FIRST_COMPLETED)
+        action = await gate  # usually done first: the decision model answers well before the model's first token
+        return (action, _END) if action else (None, await first)
+    finally:
+        for f in (gate, first):
+            if not f.done():
+                f.cancel()
+        await asyncio.gather(gate, first, return_exceptions=True)
+
+
+async def _prepend(first: object, rest):
+    if first is not _END:
+        yield first
+    async for event in rest:
+        yield event
+
+
 async def _run_turn(
     state: SessionState,
     user_text: str,
@@ -128,17 +204,15 @@ async def _run_turn(
     interrupted: asyncio.Event,
     turn: VoiceTurn,
     hooks: TurnHooks,
-    preamble: str | None,
 ) -> None:
     caller_words = ConversationMessage(role="user", content=user_text)
     _add(state, turn, caller_words)
-    if preamble:
-        await _say(sender, turn, preamble + " ", last=hooks.opener_last)
-        _add(state, turn, ConversationMessage(role="assistant", content=preamble))
     tools = tool_registry.get_openai_schema()
-    spoke = False  # the model (or a tool opener) has said something this turn; the preamble doesn't count
+    spoke = False  # the model (or a tool opener) has said something this turn; an acknowledgement doesn't count
+    gated = False  # hooks.first_output has run (once per turn, on the first round)
 
-    for round_num in range(_MAX_TOOL_ROUNDS):
+    round_num = 0
+    while round_num < _MAX_TOOL_ROUNDS:
         hooks.round_starting()  # an interrupt of earlier audio (the opener) mustn't stop this round's answer
         messages = _build_messages(state, hooks.cut_off_note, before=caller_words)
         if hooks.directive:
@@ -150,7 +224,21 @@ async def _run_turn(
         llm_started = time.perf_counter()
 
         try:
-            async for event in stream_completion(messages, tools=tools, interrupted=interrupted):
+            events = stream_completion(messages, tools=tools, interrupted=interrupted)
+            if not gated:
+                gated = True
+                try:
+                    action, first = await _gate(hooks, events)
+                except BaseException:  # e.g. cancelled during a hold to merge with the next prompt (T8)
+                    await events.aclose()
+                    raise
+                if action:
+                    await events.aclose()
+                    if action == "stop":
+                        return
+                    continue  # "restart": same round again, now with the directive
+                events = _prepend(first, events)
+            async for event in events:
                 if isinstance(event, TextToken):
                     reply_tokens.append(event.content)
                     sentence_buf.append(event.content)
@@ -164,7 +252,7 @@ async def _run_turn(
                         sentence_buf = []
                 elif isinstance(event, ToolCallStart):
                     # The model is going quiet to call a tool; say so, unless it has already said something.
-                    # An acknowledgement preamble ("Got it.") doesn't count: it didn't promise a lookup.
+                    # The controller's acknowledgement ("Got it.") doesn't count: it didn't promise a lookup.
                     if not spoke:
                         opener = hooks.tool_round_opener()
                         if opener:
@@ -244,6 +332,7 @@ async def _run_turn(
             logger.info("switching language callSid=%s %s→%s", state.call_sid, state.language, new_lang)
             await sender.switch_language(new_lang, new_lang)
             state.language = new_lang
+        round_num += 1
 
     logger.warning("hit max tool rounds callSid=%s", state.call_sid)
     await _say(sender, turn, hooks.max_rounds_reached(), last=True)

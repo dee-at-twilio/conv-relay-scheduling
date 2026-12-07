@@ -63,8 +63,16 @@ class WireFormatTest(unittest.TestCase):
         self.assertEqual(list(q["criteria"]), ["clear", "vague", "misheard"])
         self.assertTrue(q["criteria"]["misheard"].startswith("Looks like a speech-recognition error"))
 
+    def test_every_choice_label_has_a_description(self):
+        for q in policy.HOT_PATH:
+            if q.kind == "choice":
+                self.assertEqual(len(q.descriptions), len(q.options), q.id)
+                criteria = client._to_question(q)["criteria"]
+                self.assertTrue(all(criteria[o] != o.replace("_", " ") for o in q.options), q.id)
+
     def test_choice_without_descriptions_sends_names(self):
-        self.assertEqual(client._to_question(policy.TURN_NEED)["criteria"]["answer_now"], "answer now")
+        q = client.Question("x", "choice", "Which?", ("answer_now", "lookup"))
+        self.assertEqual(client._to_question(q)["criteria"]["answer_now"], "answer now")
 
     def test_silence_steps(self):
         self.assertEqual([policy.silence_step(n) for n in (1, 2, 3, 4)], ["reprompt", "nudge", "end", "end"])

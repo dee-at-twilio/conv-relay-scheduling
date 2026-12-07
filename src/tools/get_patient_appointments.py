@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+from datetime import datetime
 from typing import Any
 
 from src.db.appointment_repository import appointment_repo
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 class GetPatientAppointmentsTool(BaseTool):
     name = "get_patient_appointments"
     description = (
-        "Get the calling patient's upcoming booked appointments. "
+        "Get the calling patient's booked appointments. Past ones they didn't attend have status 'missed'. "
         "Call this before cancelling or rescheduling — it auto-identifies the patient by their phone number. "
         "Returns appointment_ids and times. If multiple, ask the patient which one before proceeding."
     )
@@ -39,6 +40,7 @@ class GetPatientAppointmentsTool(BaseTool):
         if not appointments:
             return ToolResult(tool_name=self.name, success=True, data={"appointments": [], "message": "No upcoming appointments found."})
 
+        now = datetime.now()
         data = [
             {
                 "appointment_id": a.id,
@@ -46,7 +48,8 @@ class GetPatientAppointmentsTool(BaseTool):
                 "provider_name": appointment_repo.get_provider_name(a.provider_id),
                 "start": a.start_time.isoformat(),
                 "end": a.end_time.isoformat(),
-                "status": a.status,
+                # Plain meaning, not the stored value: a past appointment still stored as booked wasn't attended
+                "status": "missed" if a.status == "booked" and a.end_time < now else a.status,
             }
             for a in appointments
         ]

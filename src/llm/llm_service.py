@@ -2,18 +2,49 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from openai import AsyncOpenAI
+import httpx
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from src.config import config
 from src.telemetry import last_llm_span, mark_latency
 
 logger = logging.getLogger(__name__)
 
-_client = AsyncOpenAI(api_key=config.openai_api_key)
+# httpx closes idle connections after 5 s by default, shorter than most gaps between turns, so each turn would open
+# a new TLS connection. Keep them for 2 minutes (as the decision client does).
+_client = AsyncOpenAI(
+    api_key=config.openai_api_key,
+    http_client=DefaultAsyncHttpxClient(
+        limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100, keepalive_expiry=120),
+    ),
+)
+_inflight: set[asyncio.Task] = set()
+
+
+def warm() -> None:
+    """Send one tiny request in the background when the call starts, so the first turn finds an open connection
+    and the client's request path already loaded. Its result is ignored."""
+    task = asyncio.ensure_future(_warm())
+    _inflight.add(task)  # keep a reference until it finishes
+    task.add_done_callback(_inflight.discard)
+
+
+async def _warm() -> None:
+    started = time.perf_counter()
+    try:
+        await _client.chat.completions.create(
+            model=config.openai_model,
+            messages=[{"role": "user", "content": "Hi"}],
+            max_completion_tokens=1,
+        )
+        logger.info("main model warmed up: %.0f ms", (time.perf_counter() - started) * 1000)
+    except Exception as exc:
+        logger.info("main model warm-up failed: %s", type(exc).__name__)
 
 
 @dataclass

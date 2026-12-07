@@ -4,12 +4,15 @@ Per-call turn controller: decides who speaks and when.
 Code makes every decision. The decision model (src/decision) only answers typed questions about the
 caller's words, and the main LLM (conversation_graph) only understands and words replies. Rules:
 
-  T1  final prompt → one decision-model request with a hard deadline
-  T2  utterance looks incomplete → hold briefly and merge with the next prompt
+  T1  final prompt → the main model starts at once; one decision-model request (hard deadline) runs alongside it,
+      and the model's first output (text or tool call) is held until the answer is in (TurnHooks.first_output)
+  T2  utterance looks incomplete → hold the model's first output briefly (the model keeps working); a prompt in
+      that time merges with it (T8)
   T3  backchannel ("okay", "mm-hm") while the agent holds the floor → drop it; if the agent was cut off, replay
   T4  vague answer → repair ladder: read back → two choices → keypad → hand off; misheard transcript → check the
-      best guess, then ask to repeat (noisy line), then offer a person. The turn always still reaches the main model
-  T5  turn needs a lookup or booking change → acknowledgement before the main model starts; "human" → hand off
+      best guess, then ask to repeat (noisy line), then offer a person. The turn always still reaches the main model:
+      its first round restarts with the directive
+  T5  turn needs a lookup or booking change → acknowledgement as soon as the decision is in; "human" → hand off
   T6  model starts a tool call before saying anything itself → opener of T5's kind (TurnHooks.tool_round_opener)
   T7  dead air mid-turn (agent audio off, nothing waiting to play) for a while → one "still checking" line
   T8  new prompt while the running turn hasn't spoken or used a tool → cancel it, merge, restart
@@ -63,6 +66,10 @@ class _Turn:
     text: str
     voice: Any              # VoiceTurn (trace span + playback accounting)
     history_start: int
+    decision: policy.TurnDecision | None = None  # None until the decision model has answered (T1)
+    allow_hold: bool = True  # False for a held fragment merged with its continuation: it isn't held again (T2)
+    holding: bool = False    # T2 hold running: a new prompt merges with this turn
+    hooks: Any = None
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     committed: bool = False  # has spoken or started a tool: can no longer be cancelled and merged
@@ -103,6 +110,9 @@ class _Hooks:
         self.directive, self.cut_off_note = directive, cut_off_note
         self.opener_last = controller._s.opener_last
 
+    async def first_output(self) -> str | None:  # T1
+        return await self._c._first_output(self._turn)
+
     def tool_round_opener(self) -> str | None:  # T6
         return self._c._opener(self._turn, self._turn.opener_kind or "tool")
 
@@ -142,7 +152,6 @@ class TurnController:
         self._lock = asyncio.Lock()  # prompts are routed one at a time; relay events never wait on it
         self._active: _Turn | None = None
         self._last: _Turn | None = None  # most recent turn that spoke (interrupt target once it's done)
-        self._held: tuple[str, Any, policy.TurnDecision] | None = None
         self._queued: tuple[str, Any, policy.TurnDecision | None] | None = None  # decision None: ask again (merged)
         self._pending_prompts = 0
         self._cut_off: tuple[str, str] | None = None  # (agent message, part heard): for the next turn's note or T11
@@ -246,49 +255,31 @@ class TurnController:
 
     async def _route(self, text: str, voice: Any, decision: policy.TurnDecision | None = None) -> None:
         """`decision`: already asked for this exact text (a queued prompt), so don't ask again."""
-        allow_hold = True
-        if self._held:  # T2: this prompt continues a held fragment
-            held_text, held_voice, _ = self._held
-            self._held = None
-            self._cancel_timer("hold")
-            held_voice.end("merged into next prompt")
-            text, allow_hold, decision = f"{held_text} {text}", False, None
-            voice.span.set_attribute("turn.merged_text", text)
+        active = self._active if self._active and not self._active.task.done() else None
+        if not active:  # T1: the turn asks the decision model itself, alongside the main model
+            await self._begin(text, voice, decision)
+            return
 
+        # A turn is already working, so the caller isn't waiting on this prompt: ask before routing it
         if decision is None:
             decision = await self._decide(text, voice)
-        active = self._active if self._active and not self._active.task.done() else None
 
         # T3: an "okay" while a turn is still working on its answer. After a cut-off it's a reply to being cut off,
-        # so it goes to the main model with the cut-off note instead.
-        if decision.response == "backchannel" and active and active.heard is None and not self._cut_off:
+        # so it goes to the main model with the cut-off note instead. During a T2 hold it continues the fragment.
+        if (decision.response == "backchannel" and active.heard is None and not self._cut_off
+                and not active.holding):
             self._note(voice, "dropped_backchannel")
             voice.end("dropped: backchannel")
             return
 
-        if active:
-            if active.committed:  # T9
-                self._queue(text, voice, decision)
-                return
-            await self._cancel(active)  # T8
-            text = f"{active.text} {text}"
-            voice.span.set_attribute("turn.merged_text", text)
-            decision = await self._decide(text, voice)
-
-        if allow_hold and decision.incomplete:  # T2
-            self._held = (text, voice, decision)
-            self._note(voice, "hold")
-            self._set_timer("hold", self._s.hold_s, lambda: self._spawn(self._release_hold()))
+        if active.committed:  # T9
+            self._queue(text, voice, decision)
             return
-        await self._begin(text, voice, decision)
-
-    async def _release_hold(self) -> None:
-        async with self._lock:
-            if not self._held:
-                return
-            text, voice, decision = self._held
-            self._held = None
-            await self._begin(text, voice, decision)
+        allow_hold = not active.holding  # T2: a held fragment merged with its continuation isn't held again
+        await self._cancel(active)  # T8
+        text = f"{active.text} {text}"
+        voice.span.set_attribute("turn.merged_text", text)
+        await self._begin(text, voice, None, allow_hold)  # asks again about the merged text
 
     def _queue(self, text: str, voice: Any, decision: policy.TurnDecision) -> None:
         if self._queued:
@@ -301,6 +292,7 @@ class TurnController:
 
     async def _cancel(self, turn: _Turn) -> None:
         turn.voice.span.set_attribute("turn.cancelled_for_merge", True)  # before cancelling: that ends the span
+        turn.voice.end("merged into next prompt")
         turn.task.cancel()
         await asyncio.gather(turn.task, return_exceptions=True)
         del self._state.messages[turn.history_start:]  # it only added the caller's words, which get merged
@@ -322,14 +314,60 @@ class TurnController:
 
     # ── running a turn ──────────────────────────────────────────────────────
 
-    async def _begin(self, text: str, voice: Any, decision: policy.TurnDecision) -> None:
+    async def _begin(self, text: str, voice: Any, decision: policy.TurnDecision | None = None,
+                     allow_hold: bool = True) -> None:
+        """Start the main model now. `decision` None: the turn asks the decision model alongside it (T1)."""
         self._cancel_timer("silence")
         cut_off_note = self._take_cut_off_note()  # the caller has taken the floor: nothing left to replay (T11)
         if cut_off_note:
             voice.span.set_attribute("controller.cut_off_note", cut_off_note)
+        turn = _Turn(text, voice, len(self._state.messages), decision=decision, allow_hold=allow_hold)
+        turn.hooks = _Hooks(self, turn, None, cut_off_note)
+        self._active = turn
+        turn.task = self._spawn(self._run_turn(
+            self._state, text, _TurnSender(self, turn), turn.interrupted, voice, hooks=turn.hooks,
+        ))
+        turn.task.add_done_callback(lambda _: self._turn_done(turn))
+        self._start_still_checking()
+
+    async def _first_output(self, turn: _Turn) -> str | None:
+        """T1: runs while the first LLM request is in flight; the model's first output waits for it.
+        Acts on the decision: hand off (T5/T4), hold (T2), acknowledge (T5), directive (T4 → restart the round)."""
+        voice = turn.voice
+        decision = turn.decision or await self._decide(turn.text, voice)
+        turn.decision, turn.opener_kind = decision, decision.opener_kind
+        directive, step = self._apply_decision(voice, decision)
+
+        if decision.wants_human or step == "handoff":  # T5 / end of the repair ladder → T16
+            reason = "caller_asked" if decision.wants_human else "not_understood"
+            self._note(voice, "handoff")
+            await self._speak_extra(turn, phrases.HANDOFF, last=True)
+            self._after_speaking.append(lambda: self._end_session({"reason": reason}))
+            return "stop"
+
+        if turn.allow_hold and decision.incomplete:  # T2: the model keeps working; a new prompt merges (T8)
+            self._note(voice, "hold")
+            turn.holding = True
+            await asyncio.sleep(self._s.hold_s)
+            turn.holding = False
+
+        if decision.opener_kind:  # T5; the lookup itself is announced only if the model calls a tool (T6)
+            phrase = self._acknowledgement()
+            if phrase:
+                self._note(voice, "opener")
+                await self._speak_extra(turn, phrase)
+
+        if directive:  # T4: the request already in flight doesn't have it
+            turn.hooks.directive = directive
+            voice.span.add_event("llm round restarted with directive")
+            return "restart"
+        return None
+
+    def _apply_decision(self, voice: Any, decision: policy.TurnDecision) -> tuple[str | None, str | None]:
+        """Counters and confirmation state from this turn's decision. Returns (directive, repair step)."""
         self._vague_streak = policy.next_streak(self._vague_streak, decision.clarity, "vague")  # T4
         self._misheard_streak = policy.next_streak(self._misheard_streak, decision.clarity, "misheard")
-        self._caller_confirmed = decision.confirmed
+        self._caller_confirmed = decision.confirmed  # T14
         step = policy.repair_step(self._vague_streak)
         # A misheard turn gets the misheard check instead of the vague ladder's step (only one directive per turn)
         misheard = policy.misheard_step(self._misheard_streak) if decision.clarity == "misheard" else None
@@ -339,28 +377,18 @@ class TurnController:
             "controller.misheard_streak": self._misheard_streak,
             "controller.repair_step": f"misheard_{misheard}" if misheard else step or "none",
         })
+        return directive, step
 
-        if decision.wants_human or step == "handoff":  # T5 / end of the repair ladder → T16
-            reason = "caller_asked" if decision.wants_human else "not_understood"
-            self._note(voice, "handoff")
-            self._state.messages.append(ConversationMessage(role="user", content=text))
-            await self._say(phrases.HANDOFF)
-            voice.end("handed off")
-            self._after_speaking.append(lambda: self._end_session({"reason": reason}))
-            return
-
-        turn = _Turn(text, voice, len(self._state.messages), opener_kind=decision.opener_kind)
-        # T5: acknowledge at once; the lookup itself is announced only if the model calls a tool (T6)
-        preamble = self._acknowledgement() if decision.opener_kind else None
-        if preamble:
-            self._note(voice, "opener")
-        hooks = _Hooks(self, turn, directive, cut_off_note)
-        self._active = turn
-        turn.task = self._spawn(self._run_turn(
-            self._state, text, _TurnSender(self, turn), turn.interrupted, voice, hooks=hooks, preamble=preamble,
-        ))
-        turn.task.add_done_callback(lambda _: self._turn_done(turn))
-        self._start_still_checking()
+    async def _speak_extra(self, turn: _Turn, phrase: str, last: bool = False) -> None:
+        """Controller words inside a running turn (acknowledgement, still-checking, hand-off). Not the model's
+        round speaking: an interrupt of them doesn't stop the answer still to come (round_spoke stays False)."""
+        turn.committed = True
+        self._cancel_timer("still_checking")  # T7: text on its way is not dead air
+        text = phrase if last else phrase + " "
+        await self._sender.speak(text, last=last)
+        turn.voice.text_sent(text, last)
+        self._state.messages.append(ConversationMessage(role="assistant", content=phrase))
+        turn.voice.message_added()
 
     def _turn_spoke(self, turn: _Turn, token: str) -> None:
         turn.committed = turn.round_spoke = True
@@ -414,11 +442,8 @@ class TurnController:
         if not phrase:
             phrase = policy.pick(phrases.STILL_CHECKING, self._used_phrases) or phrases.STILL_CHECKING[0]
             self._used_phrases.add(phrase)
-        turn.still_checked = turn.committed = True
-        await self._sender.speak(phrase + " ", last=False)
-        turn.voice.text_sent(phrase + " ", False)
-        self._state.messages.append(ConversationMessage(role="assistant", content=phrase))
-        turn.voice.message_added()
+        turn.still_checked = True
+        await self._speak_extra(turn, phrase)
 
     def _gate_tool(self, turn: _Turn, name: str, args: dict) -> ToolResult | None:
         turn.committed = True
@@ -497,7 +522,7 @@ class TurnController:
 
     def _idle(self) -> bool:
         return not (self._ended or self._agent_speaking or self._caller_speaking or self._active
-                    or self._held or self._queued or self._pending_prompts)
+                    or self._queued or self._pending_prompts)
 
     def _maybe_start_silence(self) -> None:
         if self._idle():

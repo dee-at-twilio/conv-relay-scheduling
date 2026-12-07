@@ -16,11 +16,31 @@ COMPLETE = Question("complete", "yes_no", "Has the caller finished what they wan
 TURN_NEED = Question(
     "turn_need", "choice", "What must the scheduling agent do before it can reply to the caller?",
     ("answer_now", "lookup", "availability", "change_booking", "clarify", "human"),
+    (
+        "The agent can reply straight away from what has been said, including asking the caller for a missing "
+        "detail.",
+        "The agent must look up the caller's records or appointments before it can answer, e.g. 'when is my "
+        "appointment?', 'I think I missed it'.",
+        "The agent must check which appointment times are free, e.g. the caller asked for a day or time.",
+        "The caller asked the agent to book, move or cancel an appointment now.",
+        "The agent can't act yet because it isn't clear what the caller wants, and must ask them.",
+        "The caller asked to speak to a person, such as a human, a receptionist or staff.",
+    ),
 )
 RESPONSE = Question(
     "response", "choice", "How does the caller's message respond to the agent's last message?",
     ("answered", "confirmed", "declined", "asked_something_else", "backchannel", "no_question_pending"),
+    (
+        "The agent asked a question and the caller answered it, e.g. gave a day, a time or a name.",
+        "The agent asked the caller to approve something (a booking, a change or a cancellation) and the caller "
+        "clearly said yes. Not if they hesitated, changed details or nothing was asked.",
+        "The agent asked or offered something and the caller said no or turned it down.",
+        "The caller set aside the agent's question or statement and asked or raised something different.",
+        "Only a short listening word or sound such as 'okay', 'mm-hm', 'right' or 'yeah', with nothing else.",
+        "The agent's last message didn't ask anything, and the caller said something new.",
+    ),
 )
+# Every choice label has a description: sent as its criterion, so the model doesn't have to guess what a label means.
 # Transcription goes wrong (background noise) and ConversationRelay gives no confidence, so whether the text makes
 # sense in context is the only judge. Missing words don't matter if the meaning survives: that's "clear".
 CLARITY = Question(

@@ -12,12 +12,13 @@ from src.config import config
 from src.decision.client import DecisionClient, build_client
 from src.events.event_bus import event_bus
 from src.events.event_types import SessionEvent, TranscriptEvent
+from src.llm import llm_service
 from src.llm.translate import translate
 from src.models.relay import (
     parse_inbound, SetupMessage, PromptMessage, DTMFMessage, InterruptMessage, InfoMessage, ErrorMessage,
 )
 from src.models.session import SessionState
-from src.orchestration.conversation_graph import process_turn
+from src.orchestration.conversation_graph import load_caller_context, process_turn
 from src.orchestration.turn_controller import ControllerSettings, TurnController
 from src.session.session_manager import session_manager
 from src.tools.registry import tool_registry
@@ -170,6 +171,8 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
         timeline.start_greeting(str(greeting))
     decider = _decision_client()
     decider.warm()  # opens the Clef connection while the greeting plays; its span nests under the call span
+    llm_service.warm()  # likewise for the main model
+    caller_lookup = asyncio.create_task(load_caller_context(state))  # also while the greeting plays; tool spans nest under the call span
     controller = TurnController(state, sender, timeline, decider, process_turn, tool_registry.run,
                                 _controller_settings())
 
@@ -217,6 +220,7 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
     except WebSocketDisconnect:
         logger.info("relay WS disconnected callSid=%s", call_sid)
     finally:
+        caller_lookup.cancel()
         await controller.close()
         session_manager.end_session(call_sid)
         event_bus.publish(SessionEvent(call_sid=call_sid, event="ended"))

@@ -23,3 +23,4 @@ class SessionState(BaseModel):
     pending_language_switch: str | None = None
     patient_id: str | None = None
     patient_name: str | None = None
+    caller_context: str | None = None  # looked up while the greeting plays; shown in the system prompt

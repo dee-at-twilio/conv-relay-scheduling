@@ -73,31 +73,33 @@ class FakeSender:
 
 
 class FakeDecider:
-    """Answers keyed by the caller's text: {"text": {"turn_need": ("lookup", 0.9), ...}}."""
+    """Answers keyed by the caller's text: {"text": {"turn_need": ("lookup", 0.9), ...}}.
+    `release`: if given, answers only once it's set (a decision model slower than the main model)."""
 
-    def __init__(self, by_text=None):
-        self.by_text, self.asked = by_text or {}, []
+    def __init__(self, by_text=None, release=None):
+        self.by_text, self.asked, self.release = by_text or {}, [], release
 
     async def ask(self, state, questions):
         self.asked.append(state["caller_message"])
+        if self.release:
+            await self.release.wait()
         answers = self.by_text.get(state["caller_message"])
         return {k: Answer(*v) for k, v in answers.items()} if answers else None
 
 
 class FakeGraph:
-    """Stands in for conversation_graph.process_turn. Behaviours are keyed by the caller's text."""
+    """Stands in for conversation_graph.process_turn. Behaviours are keyed by the caller's text.
+    Like the real one, the model's first output waits for hooks.first_output() (T1)."""
 
     def __init__(self):
         self.calls, self.behaviours, self.gate_results = [], {}, []
 
-    async def __call__(self, state, text, sender, interrupted, voice, hooks=None, preamble=None):
-        self.calls.append(SimpleNamespace(text=text, preamble=preamble, hooks=hooks))
+    async def __call__(self, state, text, sender, interrupted, voice, hooks=None):
+        self.calls.append(SimpleNamespace(text=text, hooks=hooks))
         self.interrupted = interrupted
         state.messages.append(ConversationMessage(role="user", content=text))
-        if preamble:
-            await sender.speak(preamble + " ")
-            voice.text_sent(preamble, False)
-            state.messages.append(ConversationMessage(role="assistant", content=preamble))
+        if await hooks.first_output() == "stop":
+            return
         await self.behaviours.get(text, reply("Sure."))(self, state, sender, voice, hooks)
 
 
@@ -147,14 +149,26 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         c.on_prompt("when is my appointment")
         await settle()
         call = self.graph.calls[0]
-        self.assertIn(call.preamble, phrases.ACKNOWLEDGEMENTS)  # true whether or not a lookup follows
+        self.assertIn(self.sender.spoken[0].strip(), phrases.ACKNOWLEDGEMENTS)  # true whether or not a lookup follows
+        self.assertEqual(self.sender.spoken[1], "Sure.")  # the acknowledgement comes before the model's reply
         self.assertIn(call.hooks.tool_round_opener(), phrases.OPENERS["lookup"])  # the model started a tool call
 
     async def test_T1_no_decision_model_means_no_opener(self):
         c = self.make()
         c.on_prompt("when is my appointment")
         await settle()
-        self.assertIsNone(self.graph.calls[0].preamble)
+        self.assertEqual(self.sender.spoken, ["Sure."])
+
+    async def test_T1_model_starts_before_the_decision_and_its_output_waits_for_it(self):
+        release = asyncio.Event()
+        c = self.make(FakeDecider(release=release))
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertEqual([call.text for call in self.graph.calls], ["when is my appointment"])  # already running
+        self.assertEqual(self.sender.spoken, [])  # but nothing said before the answer is in
+        release.set()
+        await settle()
+        self.assertEqual(self.sender.spoken, ["Sure."])
 
     async def test_T3_backchannel_dropped_while_agent_holds_floor(self):
         hold = asyncio.Event()
@@ -239,14 +253,27 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         await settle()
         c.on_prompt("Dr Lee")
         await settle()
-        self.assertEqual([call.text for call in self.graph.calls], ["I want to see Dr Lee"])
+        # The model started on the fragment while it was held; the continuation cancelled it and merged (T8)
+        self.assertEqual([call.text for call in self.graph.calls], ["I want to see", "I want to see Dr Lee"])
         self.assertEqual(self.timeline.turns[0].ended, "merged into next prompt")
+        self.assertEqual(self.users(), ["I want to see Dr Lee"])
+        self.assertEqual(self.sender.spoken, ["Sure."])
 
     async def test_T2_hold_released_after_timeout(self):
         c = self.make(FakeDecider({"I want to see": {"complete": (False, 0.9)}}), hold_s=0.03)
         c.on_prompt("I want to see")
         await settle(0.08)
         self.assertEqual([call.text for call in self.graph.calls], ["I want to see"])
+        self.assertEqual(self.sender.spoken, ["Sure."])
+
+    async def test_T2_backchannel_during_hold_continues_the_fragment(self):
+        c = self.make(FakeDecider({"I want to see": {"complete": (False, 0.9)},
+                                   "okay": {"response": ("backchannel", 0.9)}}))
+        c.on_prompt("I want to see")
+        await settle()
+        c.on_prompt("okay")
+        await settle()
+        self.assertEqual(self.graph.calls[-1].text, "I want to see okay")
 
     async def test_T13_silence_ladder_ends_call(self):
         c = self.make(silence_s=0.03)
@@ -407,7 +434,8 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         c = self.make(FakeDecider({"get me a person": {"turn_need": ("human", 0.9)}}))
         c.on_prompt("get me a person")
         await settle()
-        self.assertEqual(self.graph.calls, [])
+        self.assertEqual(self.sender.spoken, [phrases.HANDOFF])  # the model's reply is dropped
+        self.assertEqual(self.sender.end_calls, [])  # not before the hand-off line has played
         c.on_info("agentSpeaking", "off")
         await settle()
         self.assertEqual(self.sender.end_calls, [{"reason": "caller_asked"}])
