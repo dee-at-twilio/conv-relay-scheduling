@@ -9,6 +9,7 @@ Last updated 2026-12-08. How the agent works and why, how to run and debug it, w
   - the T0 filler (controller, trace timeline, config, tests);
   - the T5 phrases changed to "Sorry for the delay." / "Thanks for waiting.";
   - the background-speech line in HOW YOU LISTEN and the neutral cut-off note wording (§7), not yet tried on a call;
+  - the complaints line in HOW YOU LISTEN (§7, 2026-12-09), not yet tried on a call;
   - this docs refactor, which replaces `debugging-handoff.md`, `turn-controller.md`, `voice-agent-framework.md`, `project.md` and the skill plan.
 - **Not yet seen on a call:**
   - the T0 filler;
@@ -212,11 +213,11 @@ On the 12-07 calls nothing was confident enough to change behaviour.
    - never promise without a tool;
    - **don't say you're checking.** The system does that. On 12-04 17:06 the model's own "Let me check your information… One moment, please." put 8 s of preamble in front of an answer that was ready at 3.2 s.
    - **background speech** (12-08 15:40): a message that doesn't fit and doesn't seem meant for the agent isn't answered; the agent carries on from where it was, or asks one short question if it might be the caller. On that call "White." and "Are you asking me in the kitchen?" interrupted the agent; Jev said `misheard` at 0.55 / 0.46, below threshold, and the misheard ladder's "did you say…?" would have been the wrong response anyway. The cut-off note now says "Your previous reply was interrupted" instead of "The caller cut off…", so it no longer tells the model that the interruption was the caller.
+   - **complaints** (from §14.2, added 2026-12-09): acknowledge once in its own words ("I'm sorry you didn't get a reminder."), say plainly what it can and can't do, offer the next step, don't argue. On 12-07 10:45 and 12-09 13:12 the reminder complaint got the facts but no acknowledgement ("…so I can't say.").
 3. **WHAT YOU ALREADY KNOW ABOUT THE CALLER,** from the call-start lookup. When it's present, "always call `lookup_patient` first" is left out.
 
 Known problems:
 - The prompt references an `escalate_to_human` tool that doesn't exist.
-- It doesn't yet accept a complaint before answering (proposed complaints line, §14).
 
 **Tools** ([src/tools/](../src/tools/)): `lookup_patient` (by caller phone), `register_patient`, `get_patient_appointments`, `check_availability`, `schedule_appointment`, `reschedule_appointment`, `cancel_appointment`, `send_sms` (T15), `switch_language` (en-US, es-US, fr-FR, de-DE; sends a `language` message).
 - **Tool contract:** tools return meanings, not storage values. A past booked appointment comes back as `missed`; the DB is unchanged. This fixed "it appears to be marked as 'booked'" (12-03).
@@ -418,7 +419,7 @@ Typical latency:
 
 ## 14. Proposed, not built
 
-A reusable framework for any phone agent: an application supplies only a profile and tools. Written 2026-12-03 after the 16:27 call. Every part changes what callers experience, so each needs approval before it's built. Already built from it: HOW YOU TALK / LISTEN / HONESTY, two domain rules, the tool contract, caller context, `clarity` and its ladders, label descriptions, the decision model in parallel.
+A reusable framework for any phone agent: an application supplies only a profile and tools. Written 2026-12-03 after the 16:27 call. Every part changes what callers experience, so each needs approval before it's built. Already built from it: HOW YOU TALK / LISTEN / HONESTY, two domain rules, the tool contract, caller context, `clarity` and its ladders, label descriptions, the decision model in parallel, the complaints line (§14.2, 2026-12-09).
 
 ### 14.1 Layers
 | Layer | Contents | Per application? |
@@ -463,7 +464,7 @@ based on these, in your own words, then steer back:
 
 Also proposed: "Don't ask for anything listed under what you already know, and don't look it up again unless it may have changed or the caller says they're calling for someone else."
 
-The complaints line alone could go live now. On 12-07 10:45, "isn't that what you should have done?" got the facts but no acknowledgement.
+The complaints line is live as a HOW YOU LISTEN line (§7), worded for the current prompt; the rest of this block isn't built.
 
 ### 14.3 Question set
 How we ask:

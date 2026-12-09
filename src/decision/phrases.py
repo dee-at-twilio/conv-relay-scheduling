@@ -2,7 +2,7 @@
 
 # Said the moment a caller prompt starts a turn, before either model has answered (T0). Pure pause fillers, separate
 # from the decision model's phrases below. Rotated in order, so never the same twice in a row; not limited per call.
-FILLERS = ("Uh-huh.", "Okay.", "One moment.")
+FILLERS = ("Hmm", "Okay.", "Umm", "Right.", "I see.", "Got it.", "Thanks.", "All right.", "Sure.", "Mm-hmm.")
 
 # Openers never state facts: no dates, times, names or outcomes. Each is used at most once per call.
 # Spoken as soon as the decision model says the turn needs a lookup or booking change (T5), before the main model

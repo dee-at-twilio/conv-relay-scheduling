@@ -1,6 +1,6 @@
 # Making a phone AI agent conversational: architecture and lessons
 
-Status: living document, first version 2026-12-07. It describes the system as built and tested so far, and it will change as testing continues. Details for working on the code are in [reference.md](reference.md).
+Details for working on the code are in [reference.md](reference.md).
 
 ## 1. The problem
 
@@ -52,33 +52,22 @@ ConversationRelay handles the audio. It transcribes the caller, decides when the
 
 ## 3. Anatomy of a turn
 
-From the latest test call, the caller's fourth turn (times in seconds):
-
-| t | Event |
-|---|---|
-| 0.000 | Flux decides the caller has finished; ConversationRelay sends the final prompt |
-| 0.002 | The controller starts the main model and the decision model **at the same time** |
-| 0.157 | The decision model answers (nothing to act on this time) |
-| 0.953 | The main model's first words: sent to ConversationRelay token by token |
-| 1.142 | The caller hears the first audio |
-
-The caller waited 1.1 s. The latency budget:
-
-| Stage | Typical | Notes |
-|---|---|---|
-| End of turn (Flux) | built in | Flux decides from the audio when the caller is done; without it, ConversationRelay sends a prompt at the first pause |
-| Decision model | 120–200 ms | Runs in parallel, so the caller doesn't wait for it |
-| Main model, first token | 0.8–1.5 s | The biggest share; one extra tool round adds about 1 s |
-| Text to first audio | 0.2–1.0 s | On the platform side |
-| **Caller's wait** | **1.1–1.9 s** | End of caller speech to first agent audio, latest calls |
-
-**Hiding latency beats removing it.** A person looking something up says "okay" or "let me check" straight away. The controller does the same. The moment the caller finishes, before either model has answered, it says a short filler ("Uh-huh.", "Okay." or "One moment.", in rotation). The filler can't be mistaken for an answer and has no effect on the turn: if the caller carries on talking, it simply stops and their words are merged. This was added after the calls described here and hasn't been tested on a call yet. Then, if the decision model says the turn needs a lookup, it plays a short acknowledgement within about 150 ms. If the main model then starts a tool call without saying anything, the controller plays an opener ("Let me pull that up."). If there's 2.5 s of real dead air (no audio playing and nothing queued to play), it says "Still checking, thanks for waiting." once.
+**Hiding latency beats removing it.** The moment the caller finishes, before either model has answered, it says a short filler ("Uh-huh.", "Okay." or "One moment.", in rotation). The filler can't be mistaken for an answer and has no effect on the turn: if the caller carries on talking, it simply stops and their words are merged. Then, if the decision model says the turn needs a lookup, it plays a short acknowledgement within about 150 ms. If the main model then starts a tool call without saying anything, the controller plays an opener ("Let me pull that up."). If there's 2.5 s of real dead air (no audio playing and nothing queued to play), it says "Still checking, thanks for waiting." once.
 
 **Running the classifier in parallel.** We first ran the decision model before the main model, with a 250 ms deadline. That cost every turn ~150 ms and bought little. Now both start together, and only the main model's *first output* (its first words or tool call) waits for the decision. The decision arrives about 150 ms in and the first output about 1 s in, so in practice nothing waits. If the answer calls for something the main model's request doesn't know about, such as a repair instruction, that one round is restarted. Only those turns pay.
 
 **Knowing the caller before they speak.** The caller's number is known when the call starts. While the greeting plays, the server looks up the patient and their appointments and puts a plain-language summary in the system prompt ("WHAT YOU ALREADY KNOW ABOUT THE CALLER"). Before this, the first real turn took three model rounds (look up patient, get appointments, answer), about 4 s of model time behind "One moment while I check." Now the agent answers in one round, about 1.8 s after the caller stops. It also stopped asking known callers for their name.
 
 **Warm connections.** Every new TLS connection costs a handshake. At call start the server sends one small request to each model, so the first turn finds open connections. Idle connections are kept for two minutes: the HTTP client's default of 5 s is shorter than most gaps between turns, so without this almost every turn would open a new connection.
+
+Four things the controller does with the decision only make sense before the agent says anything (turn_controller.py:357-388):
+
+| Decision | Action | Why it has to come before the first words |
+|---|---|---|
+| `human`, or the end of the repair ladder (T5/T4) | "stop": say the hand-off line and drop the model's reply | Once the reply is playing, it can't be taken back |
+| `complete` = no (T2) | Hold the output for `HOLD_MS` | Holding only helps if the agent hasn't started talking |
+| `turn_need` = lookup / availability / change_booking (T5) | Speak an acknowledgement | It has to play before the answer |
+| `clarity` = vague / misheard (T4) | "restart": run the round again with a repair directive | The request already running doesn't have the directive. If its words had already played, the restarted round would talk over them |
 
 ## 4. Turn-taking rules, as a good listener would behave
 
@@ -89,11 +78,21 @@ The controller applies 17 rules (T0–T16, listed in [reference.md](reference.md
 - **Holding on an unfinished sentence.** If the decision model is confident the caller stopped mid-sentence ("I want to see…"), the agent's first words are held for 400 ms while the main model keeps working (T2). If the caller carries on, it merges.
 - **When the caller keeps going anyway.** In one call, Flux ended the caller's turn at two pauses of 1.2–1.4 s. Each time the agent's reply was ready, the caller resumed before its audio started. ConversationRelay dropped the queued text, the controller dropped the unheard reply from history, and the agent answered all three pieces at the end. Nothing was said over the caller, but it was close: one reply was sent 0.47 s before the caller resumed. How long to wait before taking the turn is a trade-off between interrupting and slowness, and it's still open.
 
+The model sees all of the caller's words. Whether they arrive as one merged message depends on when the continuation arrives (turn_controller.py:264-299):
+
+| When the next piece arrives | Path | What the model sees |
+|---|---|---|
+| The turn hasn't spoken or used a tool yet. The filler doesn't count as speaking. | T8: cancel the turn, merge the two pieces, start again | One message holding both pieces |
+| The turn has spoken but is still working | T9: queue the piece and run it after the turn | The first piece answered, then the queued pieces merged into one message |
+| The turn has finished working (the usual case) | A new turn | Two caller messages in a row. The reply the caller didn't hear is removed from history, and the cut-off note lists it |
+
+The model's text usually goes to Twilio about 1 s after the prompt, and the turn finishes working shortly after, long before the audio ends. A caller who resumes after 1.2–1.4 s therefore usually lands in the last row. Both splits on 12-09 went that way. Turn 4's reply still covered both pieces, because it had all the words, just not as one message.
+
 ### Being interrupted
-- **Remember only what was heard (T10).** When the caller cuts in, ConversationRelay reports what was played up to that point. History keeps only that part, so the model never thinks the caller heard something they didn't.
+- **Remember only what was heard (T10).** When the caller cuts in, ConversationRelay reports how much of the agent's reply was played. History keeps only that part of the reply; the rest goes into a note for the next turn. The caller's own words are always kept in full. So the model never thinks the caller heard something they didn't.
 - **Tell the model what was cut off, then let the caller lead.** On the next turn, the model gets a note just before the caller's words: what they heard, what they didn't, and "Respond to what the caller says now. Repeat what they missed only if it still matters." Without the last sentence, the model treated the unheard part as a to-do and repeated it, ignoring a complaint the caller had just made.
 - **Recover if they go quiet (T11).** If no prompt comes within 3 s of an interrupt, the agent restarts the cut-off sentence from its beginning ("Sorry, as I was saying…").
-- **Don't stop for "okay" (T3).** While the agent is still working on an answer, a lone "okay" or "mm-hm" is dropped instead of starting a new turn. After an interruption it isn't dropped: there it means "go on".
+- **Don't stop for "okay" (T3).** If the caller says only "okay" or "mm-hm" while the agent is still working out its reply, the agent treats it as "I'm listening": it doesn't start a new turn, and the reply plays as normal. If the caller says "okay" after cutting the agent off, it isn't ignored. There it usually means "go on", so it goes to the main model with a note of what the caller missed.
 
 ### Silence and dead air
 - **Caller silence (T13):** after 5 s, re-ask the last question; then a nudge ("If you're there, please say something or press any key."); then goodbye.
@@ -110,21 +109,13 @@ The controller applies 17 rules (T0–T16, listed in [reference.md](reference.md
 
 ## 5. The prompt: how to talk, listen and be honest
 
-Most of the improvement in the later test calls came from the prompt and the data, not from models or timing. The live prompt has three sections besides the domain rules. Each line exists because of something that went wrong on a call:
+The live prompt has three sections besides the domain rules. Each line exists because of something that went wrong on a call:
 
 **How you talk.** Everything is spoken. One or two short sentences, at most one question. Everyday words, never raw data ("missed", not `status: booked`). Dates the way people say them ("Tuesday the 1st at 10"). Apologise at most once, no stock phrases. Don't say you're checking: the system does that when it's needed.
 
 **How you listen.** Respond to what the caller just said before moving on, and answer their question first, even if the answer is "I don't know". "What?" means your last reply didn't land: say the main point in fewer words. "Yes" after an offer means do it. Hesitant replies ("okay… I don't know… fine") mean unsure or unhappy, not finished.
 
 **Honesty.** Only facts from tools or the prompt. If you don't know, including *why* something happened, say so. Never promise something you have no tool for.
-
-The same complaint on three test calls, as the rules were added (the caller's words as transcribed):
-
-| Prompt had | Caller | Agent |
-|---|---|---|
-| Neither section | "But then once you're supposed to, like, give me a call and let me know," (the start, "why didn't you call me", was lost) | "I see that you did have an appointment on December 1st at 10:00 AM. Would you like to reschedule it?" |
-| How you listen, Honesty | "Why why didn't anybody call me? I don't think I received any any call telling me or a message reminding me that I had an appointment." | "I'm sorry to hear that. While I don't have information regarding call reminders, I can help you reschedule if you'd like. Would you like to find a new time for your appointment?" (10 s) |
-| All three | "Why didn't I get a call to tell me that something went wrong?" | "I'm not able to see if reminders or calls were sent for your appointment. Would you like to schedule a new appointment with Austin James?" |
 
 The last answer still has room to improve: a person would accept the complaint first ("I'm sorry you didn't get a reminder."). That rule is designed but not yet live.
 
@@ -134,13 +125,10 @@ The last answer still has room to improve: a person would accept the complaint f
 
 A small, fast classifier that answers typed questions in ~150 ms is appealing. You get answers before the main model has produced a token. In practice, here's what we found:
 
-1. **Confident isn't correct.** Across our first calls with it, four of the seven confident answers that changed what the agent did were wrong. For example, it judged a finished sentence as unfinished because of a trailing comma in the transcript, which added an 800 ms pause. Part of this was our fault: two of the questions sent each label as its own description ("answer now"), so the model had to guess what the labels meant. Every label now has a plain description with examples.
+1. **Confident isn't correct.** Across our first calls with it, four of the seven confident answers that changed what the agent did were wrong. For example, it judged a finished sentence as unfinished because of a trailing comma in the transcript, which added an 800 ms pause. 
 2. **On the critical path, it costs every turn.** At ~150 ms per turn, it bought nothing on most turns. Running it in parallel (section 3) removed the cost.
 3. **It sees little.** To keep it fast, it gets only the agent's last message and the caller's words. It once called for a lookup when the data was already in the conversation.
-4. **Never the only trigger for consequences.** Anything costly, such as a hand-off that can't be undone or an emergency message, needs a high threshold, a second signal, or the main model's agreement. With the decision model off, the agent must still behave correctly through the prompt alone.
-5. **Where it earns its place:** things that must happen before the main model can speak (an instant acknowledgement), or a cheap second opinion on a consequential action (a noisy "yes" before a booking).
-
-The next step is to measure, not argue: replay past calls through the new question wording, and compare calls with the decision model on and off.
+4. **Never the only trigger for consequences.** Anything costly, such as a hand-off that can't be undone or an emergency message, needs a high threshold, a second signal, or the main model's agreement. 
 
 ## 7. What the transcript doesn't tell you
 
@@ -150,31 +138,4 @@ The next step is to measure, not argue: replay past calls through the new questi
 
 These are reasons to keep history to what was heard, to tell the model about cut-offs, and to check rather than act when something doesn't fit.
 
-## 8. Observability
 
-You can't tune a conversation you can't see. Every call is traced with OpenTelemetry (viewed in Arize Phoenix):
-
-- **Spans:** a `call` span with every raw ConversationRelay event; a `turn` span per caller prompt; under each turn, `llm` and `tool` spans, the decision-model request, `tts · first audio`, `agent speaking` segments and silences.
-- **On every turn:** `latency.caller_wait_ms` (end of caller speech to first agent audio), `latency.llm_ms`, `latency.tts_ms`, what was sent, what was heard, what history kept, the cut-off note, and the controller's action (hold, opener, handoff, dropped_backchannel).
-- **On every decision:** each answer and its probability, whether it arrived in time, and what the controller did with it.
-
-Most of the findings in this document came from reading one call's trace turn by turn, next to what the caller actually heard.
-
-## 9. Lessons so far
-
-1. **Judge by a good human listener**, not by response accuracy.
-2. **Separate the jobs.** Code owns timing, state and what gets sent to the caller; one model writes the replies; a fast model only gives hints.
-3. **Hide latency first, then remove it.** Acknowledge at once; do work while the greeting plays; keep connections warm; run classifiers in parallel.
-4. **Keep history honest.** Only what the caller heard counts as said.
-5. **Most wins came from the prompt and the data:** short replies, answering the question first, admitting what you don't know, and tools that return meanings.
-6. **Treat fast-model confidence as a hint**, and measure it before acting on it.
-7. **Trace everything.** Each fix in this document started with a turn where the trace showed what the caller heard and why.
-
-## 10. Open questions
-
-- **When to take the turn.** How long to wait after a pause (Flux's end-of-turn threshold and maximum silence) without making the agent feel slow.
-- **Whether the decision model pays for itself.** Compare calls with it on and off, and replay past calls through the new question wording.
-- **Accepting complaints gracefully.** One acknowledgement before the facts and the next step.
-- **Mid-speech backchannels** ("mm-hm" while the caller talks). ConversationRelay doesn't expose the caller's partial speech, so there's nothing to time them from yet.
-- **Identity before details.** With the caller looked up at call start, the agent can mention the caller's appointments before they've said who they are.
-- **A reusable framework.** Separate the generic parts (core prompt, controller rules, decision questions) from each application's profile and tools ([reference.md](reference.md#14-proposed-not-built) §14).
