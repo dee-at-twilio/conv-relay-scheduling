@@ -1,12 +1,16 @@
 """Everything the controller says or instructs without the main LLM. Content only, no logic."""
 
+# Said the moment a caller prompt starts a turn, before either model has answered (T0). Pure pause fillers, separate
+# from the decision model's phrases below. Rotated in order, so never the same twice in a row; not limited per call.
+FILLERS = ("Uh-huh.", "Okay.", "One moment.")
+
 # Openers never state facts: no dates, times, names or outcomes. Each is used at most once per call.
 # Spoken as soon as the decision model says the turn needs a lookup or booking change (T5), before the main model
 # has decided whether to call a tool, so they must be true either way: no promise of a lookup.
-ACKNOWLEDGEMENTS = ("Got it.", "Alright.", "I see.")
+ACKNOWLEDGEMENTS = ("Sorry for the delay.", "Thanks for waiting.")
 # Spoken when the main model actually starts a tool call (T6), by the kind the decision model gave, else "tool".
 OPENERS = {
-    "lookup": ("Let me pull that up.", "One moment while I look that up.", "Let me check on that for you."),
+    "lookup": ("One moment while I look that up.", "Let me check on that for you."),
     "availability": ("Let me see what's open.", "Let me check the schedule.", "One moment while I check availability."),
     "change_booking": ("Sure, let me take care of that.", "Okay, one moment.", "Let me get that sorted for you."),
     "tool": ("One moment while I check.", "Let me check on that.", "Just a moment."),  # model started a tool call first
@@ -22,11 +26,12 @@ HANDOFF = "Let me transfer you to someone who can help. One moment."
 REPLAY_PREFIX = "Sorry, as I was saying."
 
 # For the main model on the caller's next turn after cutting the agent off. The last sentence stops the model treating
-# the unheard part as a to-do and ignoring what the caller said (2026-12-04 17:39 call).
+# the unheard part as a to-do and ignoring what the caller said (2026-12-04 17:39 call). "Was interrupted", not "the
+# caller cut off": background sound interrupts too, and the model should judge whether it meant anything (12-08 15:40).
 _CUT_OFF_RESPOND = " Respond to what the caller says now. Repeat what they missed only if it still matters."
-CUT_OFF_NOTE = ('The caller cut off your previous reply. They heard: "{heard}". They did not hear: "{unheard}".'
+CUT_OFF_NOTE = ('Your previous reply was interrupted. The caller heard: "{heard}". They did not hear: "{unheard}".'
                 + _CUT_OFF_RESPOND)
-CUT_OFF_NOTE_NOTHING_HEARD = ('The caller cut off your previous reply before hearing any of it: "{unheard}".'
+CUT_OFF_NOTE_NOTHING_HEARD = ('Your previous reply was interrupted before the caller heard any of it: "{unheard}".'
                               + _CUT_OFF_RESPOND)
 KEYPAD_PREFIX = "Keypad entry:"
 

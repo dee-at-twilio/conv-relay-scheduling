@@ -4,6 +4,9 @@ Per-call turn controller: decides who speaks and when.
 Code makes every decision. The decision model (src/decision) only answers typed questions about the
 caller's words, and the main LLM (conversation_graph) only understands and words replies. Rules:
 
+  T0  caller prompt starts a turn → a filler (phrases.FILLERS, in rotation) at once, before either model; it has no bearing on the
+      turn (doesn't commit it, isn't in history, an interrupt of it is ignored). Not while earlier agent audio
+      plays or waits to play, and not after keypad digits
   T1  final prompt → the main model starts at once; one decision-model request (hard deadline) runs alongside it,
       and the model's first output (text or tool call) is held until the answer is in (TurnHooks.first_output)
   T2  utterance looks incomplete → hold the model's first output briefly (the model keeps working); a prompt in
@@ -59,6 +62,7 @@ class ControllerSettings:
     silence_s: float = 5.0            # T13
     still_checking_s: float = 2.5     # T7
     keypad_gap_s: float = 2.5         # digits are submitted on "#" or after this pause
+    filler: bool = False              # T0: a filler (phrases.FILLERS) the moment a caller prompt starts a turn
 
 
 @dataclass
@@ -73,6 +77,7 @@ class _Turn:
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     committed: bool = False  # has spoken or started a tool: can no longer be cancelled and merged
+    filler_spoken: bool = False  # T0: the filler went out; until the turn commits, it's the only audio it has played
     round_spoke: bool = False  # the LLM round now running has sent text (earlier rounds' audio doesn't count)
     opener_kind: str | None = None  # what the decision model said the turn needs (T5); picks the tool opener (T6)
     opener_used: bool = False
@@ -160,6 +165,7 @@ class TurnController:
         self._tasks: set[asyncio.Task] = set()
         self._after_tasks: set[asyncio.Task] = set()  # after-speaking work: awaited, never cancelled, at hang-up
         self._used_phrases: set[str] = set()
+        self._fillers_said = 0  # T0: fillers rotate in order
         self._agent_speaking = False
         self._caller_speaking = False
         self._vague_streak = 0
@@ -185,6 +191,8 @@ class TurnController:
         self._set_timer("keypad", self._s.keypad_gap_s, self._submit_digits)
 
     def on_interrupt(self, utterance: str | None) -> None:
+        if self._active and self._active.filler_spoken and not self._active.committed:
+            return  # T0: only the filler has played; it just stops, and whatever the caller says merges (T8)
         # Interrupts only come while agent audio plays. If the running turn hasn't spoken, that audio was the
         # previous turn's: leave the running turn alone (the caller's next prompt merges into it, T8).
         active = self._active if self._active and self._active.committed else None
@@ -255,9 +263,10 @@ class TurnController:
 
     async def _route(self, text: str, voice: Any, decision: policy.TurnDecision | None = None) -> None:
         """`decision`: already asked for this exact text (a queued prompt), so don't ask again."""
+        filler = not text.startswith(phrases.KEYPAD_PREFIX)  # T0: no filler after keypad digits
         active = self._active if self._active and not self._active.task.done() else None
         if not active:  # T1: the turn asks the decision model itself, alongside the main model
-            await self._begin(text, voice, decision)
+            await self._begin(text, voice, decision, filler=filler)
             return
 
         # A turn is already working, so the caller isn't waiting on this prompt: ask before routing it
@@ -279,7 +288,7 @@ class TurnController:
         await self._cancel(active)  # T8
         text = f"{active.text} {text}"
         voice.span.set_attribute("turn.merged_text", text)
-        await self._begin(text, voice, None, allow_hold)  # asks again about the merged text
+        await self._begin(text, voice, None, allow_hold, filler=filler)  # asks again about the merged text
 
     def _queue(self, text: str, voice: Any, decision: policy.TurnDecision) -> None:
         if self._queued:
@@ -315,7 +324,7 @@ class TurnController:
     # ── running a turn ──────────────────────────────────────────────────────
 
     async def _begin(self, text: str, voice: Any, decision: policy.TurnDecision | None = None,
-                     allow_hold: bool = True) -> None:
+                     allow_hold: bool = True, filler: bool = False) -> None:
         """Start the main model now. `decision` None: the turn asks the decision model alongside it (T1)."""
         self._cancel_timer("silence")
         cut_off_note = self._take_cut_off_note()  # the caller has taken the floor: nothing left to replay (T11)
@@ -324,11 +333,26 @@ class TurnController:
         turn = _Turn(text, voice, len(self._state.messages), decision=decision, allow_hold=allow_hold)
         turn.hooks = _Hooks(self, turn, None, cut_off_note)
         self._active = turn
+        if filler:
+            await self._speak_filler(turn)  # before the main model starts, so it's always heard first
         turn.task = self._spawn(self._run_turn(
             self._state, text, _TurnSender(self, turn), turn.interrupted, voice, hooks=turn.hooks,
         ))
         turn.task.add_done_callback(lambda _: self._turn_done(turn))
         self._start_still_checking()
+
+    async def _speak_filler(self, turn: _Turn) -> None:
+        """T0: fills the wait while both models work, as its own utterance. It has no bearing on the turn: it doesn't
+        commit it (a caller carrying on still merges, T8), isn't in history or the turn's sent text, and an interrupt
+        of it is ignored. Skipped while earlier agent audio is playing or still waiting to play: the agent has the floor."""
+        last = self._last
+        if not self._s.filler or not phrases.FILLERS or self._agent_speaking or (last and not last.voice.ended):
+            return
+        phrase = phrases.FILLERS[self._fillers_said % len(phrases.FILLERS)]
+        self._fillers_said += 1
+        turn.filler_spoken = True
+        await self._sender.speak(phrase, last=True)
+        turn.voice.filler_sent(phrase)
 
     async def _first_output(self, turn: _Turn) -> str | None:
         """T1: runs while the first LLM request is in flight; the model's first output waits for it.

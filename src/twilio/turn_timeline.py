@@ -105,6 +105,9 @@ class VoiceTurn:
         self._own_messages = 0
         self._interrupted = False
         self._superseded = False
+        self._filler_ns: int | None = None        # the controller's filler went out (T0); not part of sent_text
+        self._filler_audio_ns: int | None = None
+        self._filler_done = False
         self.processing_done = False
         self.ended = False
 
@@ -161,6 +164,37 @@ class VoiceTurn:
             # so Twilio may never send a fresh "agent speaking on" for this turn.
             self._tts_measured = False
             self.span.add_event("first text sent while other agent audio still playing")
+
+    def filler_sent(self, text: str) -> None:
+        """The controller's filler (T0) went out. It isn't this turn's text: not queued for playback, and its audio
+        and an interrupt of it aren't counted as the turn's."""
+        if self.ended:
+            return
+        self._filler_ns = time.time_ns()
+        self.span.add_event("filler sent", {"text": text})
+        self.span.set_attributes({"turn.filler": text, "latency.filler_sent_ms": _ms(self._start_ns, self._filler_ns)})
+
+    def filler_audio(self, on: bool, now: int) -> bool:
+        """Agent audio on/off that belongs to the filler. It was sent before anything else of this turn and only when
+        no other agent audio was playing or queued, so the first audio after it is the filler's. True: it was."""
+        if self.ended or self._filler_ns is None or self._filler_done:
+            return False
+        if on:
+            if self._filler_audio_ns:
+                return False
+            self._filler_audio_ns = now
+            self.span.add_event("filler audio started", timestamp=now)
+            self.span.set_attributes({
+                "latency.filler_wait_ms": _ms(self._start_ns, now),   # end of caller speech → filler heard
+                "latency.filler_tts_ms": _ms(self._filler_ns, now),   # filler sent → filler heard
+            })
+            return True
+        if not self._filler_audio_ns:
+            return False
+        self._filler_done = True
+        self.span.add_event("filler audio finished", timestamp=now)
+        self.span.set_attribute("turn.filler_audio_ms", _ms(self._filler_audio_ns, now))
+        return True
 
     def add_llm_ms(self, ms: float) -> None:
         self._llm_ms += ms
@@ -271,6 +305,11 @@ class VoiceTurn:
     def on_interrupt(self, utterance: str | None, duration_ms: int | None, playing: bool = True) -> None:
         """`playing`: this turn's audio was the one playing. Queued turns' audio is discarded unheard."""
         if self.ended:
+            return
+        if self._filler_ns and not self._first_speech_ns:
+            # Only the filler had gone out (T0): it just stops, and the turn carries on as if it never played
+            self._filler_done = True
+            self.span.add_event("filler interrupted", {"utterance_until_interrupt": utterance or ""})
             return
         self._interrupted = True  # don't wait for agent audio that won't come
         self.span.add_event("caller interrupted", {
@@ -561,6 +600,8 @@ class TurnTimeline:
                     if not self.caller_speaking:  # a barge-in isn't silence
                         self._quiet_since, self._quiet_after = now, "agent finished speaking"
                 self._greeting_audio(on, now)
+                if self._current and self._current.filler_audio(on, now):
+                    return  # the filler's audio (T0), not the turn's
                 playing = self._playing_turn()
                 if playing:
                     playing.on_agent_audio(on, now)

@@ -252,7 +252,7 @@ async def _run_turn(
                         sentence_buf = []
                 elif isinstance(event, ToolCallStart):
                     # The model is going quiet to call a tool; say so, unless it has already said something.
-                    # The controller's acknowledgement ("Got it.") doesn't count: it didn't promise a lookup.
+                    # The controller's acknowledgement (T5) doesn't count: it didn't promise a lookup.
                     if not spoke:
                         opener = hooks.tool_round_opener()
                         if opener:

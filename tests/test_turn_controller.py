@@ -1,4 +1,4 @@
-"""Turn-controller rules (T1–T16) against fakes: no network, no LLM, no Twilio."""
+"""Turn-controller rules (T0–T16) against fakes: no network, no LLM, no Twilio."""
 import asyncio
 import unittest
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from src.models.tools import ToolResult
 from src.orchestration.turn_controller import ControllerSettings, TurnController
 
 SLOW = 10.0  # timers a test isn't about
+F = phrases.FILLERS
 
 
 class FakeSpan:
@@ -35,9 +36,13 @@ class FakeVoice:
         return "".join(self.sent).strip()
 
     fully_played = False
+    filler = None
 
     def text_sent(self, token, last):
         self.sent.append(token)
+
+    def filler_sent(self, text):
+        self.filler = text
 
     def message_added(self):
         pass
@@ -63,10 +68,11 @@ class FakeTimeline:
 
 class FakeSender:
     def __init__(self):
-        self.spoken, self.end_calls = [], []
+        self.spoken, self.lasts, self.end_calls = [], [], []
 
     async def speak(self, token, last=False, **kwargs):
         self.spoken.append(token)
+        self.lasts.append(last)
 
     async def end_session(self, handoff_data=None):
         self.end_calls.append(handoff_data)
@@ -498,6 +504,92 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         c.on_info("agentSpeaking", "off")
         await settle()
         self.assertEqual(self.sender.end_calls, [{"reason": "max_rounds"}])
+
+    # ── T0: the filler ──────────────────────────────────────────────────────
+
+    async def test_T0_filler_first_as_its_own_utterance_and_not_in_history(self):
+        release = asyncio.Event()
+        c = self.make(FakeDecider(release=release), filler=True)
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertEqual(self.sender.spoken, [F[0]])  # before either model has answered
+        self.assertEqual(self.sender.lasts, [True])
+        release.set()
+        await settle()
+        self.assertEqual(self.sender.spoken, [F[0], "Sure."])
+        voice = self.timeline.turns[0]
+        self.assertEqual(voice.filler, F[0])  # traced
+        self.assertEqual(voice.sent, ["Sure."])  # but not the turn's text
+        self.assertEqual([m.content for m in self.state.messages if m.role == "assistant"], ["Sure."])
+
+    async def test_T0_filler_leaves_T5_alone(self):
+        c = self.make(FakeDecider({"when is my appointment": {"turn_need": ("lookup", 0.95)}}), filler=True)
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertEqual(self.sender.spoken[0], F[0])
+        self.assertIn(self.sender.spoken[1].strip(), phrases.ACKNOWLEDGEMENTS)
+        self.assertEqual(self.sender.spoken[2], "Sure.")
+
+    async def test_T0_caller_carrying_on_after_filler_still_merges(self):
+        never = asyncio.Event()
+        c = self.make(filler=True)
+        self.graph.behaviours["I need to"] = reply("", before=never)
+        c.on_prompt("I need to")
+        await settle()
+        c.on_interrupt("Uh")  # the caller talks over the filler
+        c.on_prompt("reschedule")
+        await settle()
+        self.assertEqual(self.graph.calls[-1].text, "I need to reschedule")  # merged (T8), not queued (T9)
+        self.assertEqual(self.users(), ["I need to reschedule"])
+        self.assertEqual(self.sender.spoken, [F[0], F[1], "Sure."])  # the merged turn is a new wait
+
+    async def test_T0_interrupt_of_filler_is_ignored(self):
+        never = asyncio.Event()
+        c = self.make(filler=True, interrupt_recovery_s=0.03)
+        c.on_prompt("hello")
+        await settle()
+        self.timeline.turns[0].end("agent finished speaking")  # "Sure." has played
+        self.graph.behaviours["book tuesday"] = reply("", before=never)
+        c.on_prompt("book tuesday")
+        await settle()
+        c.on_interrupt("Uh")  # the caller talks over the filler and no prompt follows (a cough)
+        await settle(0.06)
+        self.assertFalse(self.graph.interrupted.is_set())  # the turn's answer isn't stopped
+        self.assertEqual([m.content for m in self.state.messages if m.role == "assistant"], ["Sure."])  # untouched
+        self.assertFalse(any(s.startswith(phrases.REPLAY_PREFIX) for s in self.sender.spoken))  # nothing replayed
+
+    async def test_T0_no_filler_while_earlier_agent_audio_plays_or_waits(self):
+        c = self.make(filler=True)
+        c.on_prompt("hello")
+        await settle()
+        c.on_prompt("and friday")  # "Sure." was sent but hasn't played yet
+        await settle()
+        self.timeline.turns[1].end("agent finished speaking")
+        c.on_info("agentSpeaking", "on")
+        c.on_prompt("thanks")  # agent audio playing
+        await settle()
+        self.assertEqual(self.sender.spoken, [F[0], "Sure.", "Sure.", "Sure."])
+        c.on_info("agentSpeaking", "off")
+        self.timeline.turns[2].end("agent finished speaking")
+        c.on_prompt("bye")  # the agent has finished: the caller is waiting again
+        await settle()
+        self.assertEqual(self.sender.spoken[-2:], [F[1], "Sure."])  # the next one in rotation
+
+    async def test_T0_fillers_rotate_in_order(self):
+        c = self.make(filler=True)
+        for i in range(len(F) + 1):
+            c.on_prompt(f"prompt {i}")
+            await settle()
+            self.timeline.turns[-1].end("agent finished speaking")  # its reply has played
+        fillers = [s for s in self.sender.spoken if s != "Sure."]
+        self.assertEqual(fillers, list(F) + [F[0]])  # never the same twice in a row; starts over after the last
+
+    async def test_T0_no_filler_after_keypad_digits(self):
+        c = self.make(filler=True)
+        for d in "0115#":
+            c.on_dtmf(d)
+        await settle()
+        self.assertEqual(self.sender.spoken, ["Sure."])
 
 
 if __name__ == "__main__":

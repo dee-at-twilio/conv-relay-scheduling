@@ -1,6 +1,6 @@
 # Making a phone AI agent conversational: architecture and lessons
 
-Status: living document, first version 2026-12-07. It describes the system as built and tested so far, and it will change as testing continues. Details for working on the code are in [debugging-handoff.md](debugging-handoff.md), [turn-controller.md](turn-controller.md) and [voice-agent-framework.md](voice-agent-framework.md).
+Status: living document, first version 2026-12-07. It describes the system as built and tested so far, and it will change as testing continues. Details for working on the code are in [reference.md](reference.md).
 
 ## 1. The problem
 
@@ -28,7 +28,7 @@ None of these is a language-model intelligence problem. They're problems of turn
      │  WebSocket: prompt / interrupt / info / dtmf  ⇅  text tokens
      ▼
  Our server
-  ├─ Turn controller (code) ── decides who speaks and when: rules T1–T16, timers, counters
+  ├─ Turn controller (code) ── decides who speaks and when: rules T0–T16, timers, counters
   ├─ Decision model (fast classifier) ── answers typed questions about each caller message
   ├─ Main model (gpt-4o) ── understands the caller, calls tools, words every reply
   ├─ Tools ── patient records, appointments, availability, booking, SMS
@@ -48,7 +48,7 @@ ConversationRelay handles the audio. It transcribes the caller, decides when the
 
 **Why code owns turn-taking.** Turn-taking needs a clock (silence, holds, dead air), memory across events (what was heard before an interrupt, how many unclear answers in a row), and the ability to cancel and merge work. A model that sees one message at a time can't hold any of that, and its probabilities still need thresholds that someone has to own.
 
-**Why there's no fast talker.** We first tried a fast model and a slow model on every turn. Both produced a response, and the turn controller decided which to send to ConversationRelay, taking whichever came first. It didn't help latency. In testing, the two generators also repeated each other on the same turn ("Sure, let me check." then "Sure! Let me check that for you."). So the only fast model left is a classifier (section 6), and the main model writes every reply. The controller's own words are fixed phrases that state no facts ("Got it.", "Let me check the schedule."). They're added to the conversation history so the main model knows they were said.
+**Why there's no fast talker.** We first tried a fast model and a slow model on every turn. Both produced a response, and the turn controller decided which to send to ConversationRelay, taking whichever came first. It didn't help latency. In testing, the two generators also repeated each other on the same turn ("Sure, let me check." then "Sure! Let me check that for you."). So the only fast model left is a classifier (section 6), and the main model writes every reply. The controller's own words are fixed phrases that state no facts ("Thanks for waiting.", "Let me check the schedule."). They're added to the conversation history so the main model knows they were said. The one exception is the filler said the moment the caller finishes ("Uh-huh."): it carries no content, so it's left out of history (section 3).
 
 ## 3. Anatomy of a turn
 
@@ -72,7 +72,7 @@ The caller waited 1.1 s. The latency budget:
 | Text to first audio | 0.2–1.0 s | On the platform side |
 | **Caller's wait** | **1.1–1.9 s** | End of caller speech to first agent audio, latest calls |
 
-**Hiding latency beats removing it.** A person looking something up says "okay" or "let me check" straight away. The controller does the same: if the decision model says the turn needs a lookup, it plays a short acknowledgement within about 150 ms. If the main model then starts a tool call without saying anything, the controller plays an opener ("Let me pull that up."). If there's 2.5 s of real dead air (no audio playing and nothing queued to play), it says "Still checking, thanks for waiting." once.
+**Hiding latency beats removing it.** A person looking something up says "okay" or "let me check" straight away. The controller does the same. The moment the caller finishes, before either model has answered, it says a short filler ("Uh-huh.", "Okay." or "One moment.", in rotation). The filler can't be mistaken for an answer and has no effect on the turn: if the caller carries on talking, it simply stops and their words are merged. This was added after the calls described here and hasn't been tested on a call yet. Then, if the decision model says the turn needs a lookup, it plays a short acknowledgement within about 150 ms. If the main model then starts a tool call without saying anything, the controller plays an opener ("Let me pull that up."). If there's 2.5 s of real dead air (no audio playing and nothing queued to play), it says "Still checking, thanks for waiting." once.
 
 **Running the classifier in parallel.** We first ran the decision model before the main model, with a 250 ms deadline. That cost every turn ~150 ms and bought little. Now both start together, and only the main model's *first output* (its first words or tool call) waits for the decision. The decision arrives about 150 ms in and the first output about 1 s in, so in practice nothing waits. If the answer calls for something the main model's request doesn't know about, such as a repair instruction, that one round is restarted. Only those turns pay.
 
@@ -82,7 +82,7 @@ The caller waited 1.1 s. The latency budget:
 
 ## 4. Turn-taking rules, as a good listener would behave
 
-The controller applies 16 rules (T1–T16, listed in [turn-controller.md](turn-controller.md)). Grouped by the human behaviour they copy:
+The controller applies 17 rules (T0–T16, listed in [reference.md](reference.md#5-turn-controller-rules)). Grouped by the human behaviour they copy:
 
 ### Let the caller finish
 - **Fragments merge.** If the caller starts speaking again before the agent has said anything or called a tool, the running turn is cancelled and the two pieces of text are merged (T8). If the agent has already started, the new words queue and are answered next (T9).
@@ -177,4 +177,4 @@ Most of the findings in this document came from reading one call's trace turn by
 - **Accepting complaints gracefully.** One acknowledgement before the facts and the next step.
 - **Mid-speech backchannels** ("mm-hm" while the caller talks). ConversationRelay doesn't expose the caller's partial speech, so there's nothing to time them from yet.
 - **Identity before details.** With the caller looked up at call start, the agent can mention the caller's appointments before they've said who they are.
-- **A reusable framework.** Separate the generic parts (core prompt, controller rules, decision questions) from each application's profile and tools ([voice-agent-framework.md](voice-agent-framework.md)).
+- **A reusable framework.** Separate the generic parts (core prompt, controller rules, decision questions) from each application's profile and tools ([reference.md](reference.md#14-proposed-not-built) §14).

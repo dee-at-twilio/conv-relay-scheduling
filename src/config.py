@@ -57,6 +57,7 @@ class AppConfig(BaseSettings):
     silence_ms: int = 5000
     still_checking_ms: int = 2500
     keypad_gap_ms: int = 2500
+    filler: bool = True  # T0: a filler (phrases.FILLERS) the moment a caller prompt starts a turn
 
     @property
     def http_url(self) -> str:

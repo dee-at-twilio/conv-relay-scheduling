@@ -1,7 +1,7 @@
 # Scheduling agent with Conversation Relay
 A patient appointment scheduling voice agent using Twilio Programmable Voice and Conversation Relay in Python/FastAPI.
 
-How the agent is made conversational (turn controller, decision model, prompt, latency, tracing): [docs/conversational-voice-agent.md](docs/conversational-voice-agent.md).
+How the agent is made conversational (turn controller, decision model, prompt, latency, tracing): [docs/conversational-voice-agent.md](docs/conversational-voice-agent.md). How it works in detail, configuration, debugging and open issues: [docs/reference.md](docs/reference.md).
 
 ![Appointments](docs/appointments.png)
 
@@ -51,7 +51,7 @@ Once created, open .env in your code editor. You are required to set the followi
 | `TTS_VOICE` `TTS_LANGUAGE` | Optional. The voice and language chosen for the agent. Check docs for [available options](https://www.twilio.com/docs/voice/twiml/say/text-speech#available-voices-and-languages)  |
 | `TRANSCRIPTION_PROVIDER` `SPEECHMODEL` `TRANSCRIPTION_LANGUAGE` | Optional. Speech-to-text; default Deepgram `flux`, which decides when the caller has finished speaking |
 | `TURN_DETECTION` `EOT_THRESHOLD` `SPEECH_TIMEOUT` `IGNORE_BACKCHANNEL` `ECHO_PROMPT_FILTERING` | Optional. How Conversation Relay takes turns; see `.env.example` |
-| `DECISION_PROVIDER` and the turn-controller settings | Optional. A fast decision model (`none`, `clef` or `jev`) and the controller's timers; see [docs/turn-controller.md](docs/turn-controller.md) |
+| `DECISION_PROVIDER`, `FILLER` and the turn-controller settings | Optional. A fast decision model (`none`, `clef` or `jev`), the filler on/off, and the controller's timers; see [docs/reference.md](docs/reference.md#9-configuration) |
 | `OTEL_EXPORTER_ENDPOINT` | Optional. OpenTelemetry traces (OTLP/HTTP), e.g. Arize Phoenix at `http://localhost:6006/v1/traces`; empty = no tracing |
 
 ## Configure the Voice Webhook
@@ -118,13 +118,13 @@ The agent receives patient utterances from Conversation Relay, decides how to re
 When the call starts, while the greeting plays, the server looks up the caller by phone number (patient record and appointments) and puts a plain-language summary in the system prompt, and opens the connections to the models.
 
 A per-call **turn controller** ([src/orchestration/turn_controller.py](src/orchestration/turn_controller.py)) decides who speaks and when. When a message arrives from Conversation Relay:
-1. The controller starts the LLM turn at once. An optional fast decision model is asked about the utterance at the same time (finished speaking? needs a lookup? answers the agent's question? transcript makes sense?), and the LLM's first output waits for its answer.
+1. The controller says a short filler ("Uh-huh.") and starts the LLM turn at once. An optional fast decision model is asked about the utterance at the same time (finished speaking? needs a lookup? answers the agent's question? transcript makes sense?), and the LLM's first output waits for its answer.
 2. The LLM response is streamed token by token to Conversation Relay, so speech synthesis starts immediately.
 3. If the LLM requests a tool call, the controller may say a short opener ("Let me check the schedule."), the tool runs server-side, the result goes back to the LLM, and this repeats until the LLM produces a final spoken reply, all within one patient turn.
 4. The final text is sent with `last=true` to signal the end of the turn.
 5. If the patient interrupts, streaming stops, and history keeps only what the patient actually heard; the next turn tells the LLM what was cut off.
 
-The controller also merges sentence fragments, drops "okay"s while the agent is working, re-asks after silence, repairs unclear answers, holds bookings until the patient confirms, and sends SMS confirmations after the agent finishes speaking. The rules are listed in [docs/turn-controller.md](docs/turn-controller.md).
+The controller also merges sentence fragments, drops "okay"s while the agent is working, re-asks after silence, repairs unclear answers, holds bookings until the patient confirms, and sends SMS confirmations after the agent finishes speaking. The rules are listed in [docs/reference.md](docs/reference.md#5-turn-controller-rules).
 
 ## System Prompt and Tool Definitions
 A [clear system prompt](https://github.com/dee-at-twilio/conv-relay-scheduling/blob/main/src/llm/system_prompt.py) is crucial for steering the LLM to act as a reliable scheduling agent.  
