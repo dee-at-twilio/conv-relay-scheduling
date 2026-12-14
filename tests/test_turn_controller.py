@@ -283,7 +283,7 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_T13_silence_ladder_ends_call(self):
         c = self.make(silence_s=0.03)
-        for expected in ("Sorry, I didn't catch that. How can I help you today?", phrases.SILENCE_NUDGE, phrases.SILENCE_GOODBYE):
+        for expected in ("How can I help you today?", phrases.SILENCE_NUDGE, phrases.SILENCE_GOODBYE):
             c.on_info("agentSpeaking", "on")
             c.on_info("agentSpeaking", "off")
             await settle(0.06)
@@ -302,7 +302,7 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         await settle()
         c.on_info("agentSpeaking", "off")
         await settle(0.06)
-        self.assertTrue(self.sender.spoken[-1].startswith("Sorry, I didn't catch that."))  # step 1 again, not the nudge
+        self.assertNotIn(self.sender.spoken[-1], (phrases.SILENCE_NUDGE, phrases.SILENCE_GOODBYE))  # step 1 again
 
     async def test_T10_T11_history_keeps_heard_part_and_replays(self):
         c = self.make(interrupt_recovery_s=0.03)
@@ -317,6 +317,32 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant, ["Your appointment is on Tuesday..."])
         await settle(0.06)
         self.assertEqual(self.sender.spoken[-1], f"{phrases.REPLAY_PREFIX} {full}")
+
+    async def test_T10_interrupted_controller_line_keeps_heard_part(self):
+        # 12-14 12:06: the silence prompt was cut off at "Sorry," but history said it was all heard
+        c = self.make(silence_s=0.03)
+        self.state.messages.append(ConversationMessage(role="assistant", content="Is now a good time for you?"))
+        c.on_info("agentSpeaking", "off")
+        await settle(0.06)  # T13 re-asks
+        self.assertEqual(self.sender.spoken[-1], "Is now a good time for you?")
+        c.on_info("agentSpeaking", "on")
+        c.on_interrupt("Is now")
+        c.on_info("agentSpeaking", "off")
+        c.on_prompt("okay but you're talking over me")
+        await settle()
+        assistant = [m.content for m in self.state.messages if m.role == "assistant"]
+        self.assertEqual(assistant[:2], ["Is now a good time for you?", "Is now..."])
+        note = self.graph.calls[-1].hooks.cut_off_note
+        self.assertIn('They did not hear: "a good time for you?"', note)
+
+    async def test_T10_interrupted_greeting_keeps_heard_part(self):
+        c = self.make()
+        c.greeting_played("Hi, it's Carla. Have you got a minute?")
+        c.on_interrupt("Hi, it's Carla.")
+        c.on_prompt("who?")
+        await settle()
+        self.assertEqual(self.state.messages[0].content, "Hi, it's Carla....")
+        self.assertIn("Have you got a minute?", self.graph.calls[-1].hooks.cut_off_note)
 
     async def test_T10_next_turn_is_told_what_was_cut_off(self):
         c = self.make()

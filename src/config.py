@@ -15,6 +15,14 @@ class AppConfig(BaseSettings):
     openai_api_key: str
     openai_model: str = "gpt-4o"
 
+    # Which agent this server runs (src/profiles.py); read at startup, so a change needs a restart
+    agent_profile: str = "scheduling"  # "scheduling" | "car_finance"
+    rules_first: bool = False  # the shared talking and listening rules before the agent's script (true) or after it
+    # car_finance runtime values, set by hand for testing (their runtime would supply them per call)
+    car_finance_direction: str = "inbound"  # "inbound" (they rang us) | "outbound" (we rang them)
+    car_finance_handoff_available: bool = False  # inbound only: a live transfer is possible now (outbound always is)
+    car_finance_licence_type: str = "Full UK Driving Licence"  # as stored; "" or "unknown" means none on file
+
     db: str = ""
     db_path: str = "scheduling.db"
 
@@ -54,7 +62,7 @@ class AppConfig(BaseSettings):
     opener_last: bool = False  # True: opener plays as its own utterance; False: the reply flows on from it
     hold_ms: int = 400
     interrupt_recovery_ms: int = 3000
-    silence_ms: int = 5000
+    silence_ms: int = 7000  # T13; 5000 until 12-14, when it spoke as a wary caller was about to answer
     still_checking_ms: int = 2500
     keypad_gap_ms: int = 2500
     filler: bool = True  # T0: a filler (phrases.FILLERS) the moment a caller prompt starts a turn

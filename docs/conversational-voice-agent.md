@@ -117,7 +117,7 @@ The live prompt has three sections besides the domain rules. Each line exists be
 
 **Honesty.** Only facts from tools or the prompt. If you don't know, including *why* something happened, say so. Never promise something you have no tool for.
 
-The last answer still has room to improve: a person would accept the complaint first ("I'm sorry you didn't get a reminder."). That rule is designed but not yet live.
+The last answer still has room to improve: a person would accept the complaint first ("I'm sorry you didn't get a reminder."). That rule is now in the prompt, but not yet tested on a call.
 
 **Tools return meanings, not storage.** A past appointment still stored as `booked` is returned as `missed`. With that and one domain rule ("A missed appointment: say when it was, without blame, and offer to book a new one"), the agent went from "you had an appointment… would you like to reschedule?" to "That's okay. The appointment you missed was on Tuesday, December first, with Austin James. Would you like to schedule a new one?"
 

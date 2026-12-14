@@ -2,7 +2,7 @@
 
 # Said the moment a caller prompt starts a turn, before either model has answered (T0). Pure pause fillers, separate
 # from the decision model's phrases below. Rotated in order, so never the same twice in a row; not limited per call.
-FILLERS = ("Hmm", "Okay.", "Umm", "Right.", "I see.", "Got it.", "Thanks.", "All right.", "Sure.", "Mm-hmm.")
+FILLERS = ("Okay.", "Right.", "I see.", "Got it.", "Thanks.", "All right.", "Sure.", "Mm-hmm.")
 
 # Openers never state facts: no dates, times, names or outcomes. Each is used at most once per call.
 # Spoken as soon as the decision model says the turn needs a lookup or booking change (T5), before the main model
@@ -17,8 +17,9 @@ OPENERS = {
 }
 STILL_CHECKING = ("Still checking, thanks for waiting.", "Thanks for bearing with me, nearly there.")
 
-SILENCE_REPROMPT = "Sorry, I didn't catch that. {question}"
-SILENCE_REPROMPT_DEFAULT = "Sorry, I didn't catch that. Are you still there?"
+# Nothing was said, so nothing to "not catch" (12-14 12:06: "Sorry, I didn't catch that" after silence)
+SILENCE_REPROMPT = "{question}"
+SILENCE_REPROMPT_DEFAULT = "Are you still there?"
 SILENCE_NUDGE = "I'm having trouble hearing you. If you're there, please say something or press any key."
 SILENCE_GOODBYE = "I'll let you go for now. Please call back anytime. Goodbye."
 

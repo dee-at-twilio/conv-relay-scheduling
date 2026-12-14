@@ -21,7 +21,7 @@ from src.models.session import SessionState
 from src.orchestration.conversation_graph import load_caller_context, process_turn
 from src.orchestration.turn_controller import ControllerSettings, TurnController
 from src.session.session_manager import session_manager
-from src.tools.registry import tool_registry
+from src.profiles import profile
 from src.twilio.bridge_manager import BridgeParticipant, bridge_manager
 from src.twilio.relay_sender import ConversationRelaySender
 from src.twilio.turn_timeline import TurnTimeline
@@ -117,10 +117,11 @@ def _log_inbound(span: trace.Span, data: dict, raw: str) -> None:
 
 
 # Tools whose success means the call achieved something
-_ACTION_TOOLS = {"schedule_appointment", "reschedule_appointment", "cancel_appointment", "register_patient", "send_sms"}
+_ACTION_TOOLS = {"schedule_appointment", "reschedule_appointment", "cancel_appointment", "register_patient", "send_sms",
+                 "end_call_without_callback", "handoff", "TransferToAgent"}  # car_finance (mocks for now)
 
 
-def _record_call_summary(state: SessionState, greeting: str | None = None) -> None:
+def _record_call_summary(state: SessionState) -> None:
     """Fill the root span's input/output/metadata so each call is readable (and evaluable) from the Spans list."""
     span = trace.get_current_span()
     if not span.is_recording():
@@ -142,8 +143,7 @@ def _record_call_summary(state: SessionState, greeting: str | None = None) -> No
         "language": state.language,
         "patient_identified": state.patient_id is not None,
     }
-    transcript = [f"agent (greeting): {greeting}"] if greeting else []
-    transcript += [f"{'caller' if m.role == 'user' else 'agent'}: {m.content}" for m in spoken]
+    transcript = [f"{'caller' if m.role == 'user' else 'agent'}: {m.content}" for m in spoken]  # greeting included
     span.set_attributes({
         SpanAttributes.INPUT_VALUE: next((m.content for m in spoken if m.role == "user"), ""),
         SpanAttributes.OUTPUT_VALUE: "\n".join(transcript),
@@ -173,9 +173,12 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
     decider = _decision_client()
     decider.warm()  # opens the Clef connection while the greeting plays; its span nests under the call span
     llm_service.warm()  # likewise for the main model
-    caller_lookup = asyncio.create_task(load_caller_context(state))  # also while the greeting plays; tool spans nest under the call span
-    controller = TurnController(state, sender, timeline, decider, process_turn, tool_registry.run,
+    # also while the greeting plays; tool spans nest under the call span
+    caller_lookup = asyncio.create_task(load_caller_context(state)) if profile.lookup_caller else None
+    controller = TurnController(state, sender, timeline, decider, process_turn, profile.tools.run,
                                 _controller_settings())
+    if greeting:
+        controller.greeting_played(str(greeting))
 
     try:
         async for raw in ws.iter_text():
@@ -221,12 +224,13 @@ async def _run_agent_loop(ws: WebSocket, sender: ConversationRelaySender, setup:
     except WebSocketDisconnect:
         logger.info("relay WS disconnected callSid=%s", call_sid)
     finally:
-        caller_lookup.cancel()
+        if caller_lookup:
+            caller_lookup.cancel()
         await controller.close()
         session_manager.end_session(call_sid)
         event_bus.publish(SessionEvent(call_sid=call_sid, event="ended"))
         timeline.end_call()
-        _record_call_summary(state, timeline.greeting_text)
+        _record_call_summary(state)
 
 
 async def _run_bridge_loop(ws: WebSocket, sender: ConversationRelaySender, setup: SetupMessage) -> None:

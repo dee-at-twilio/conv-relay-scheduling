@@ -12,7 +12,14 @@ from src.decision.client import Answer, Question
 
 # ── questions (one request per final prompt) ────────────────────────────────
 
-COMPLETE = Question("complete", "yes_no", "Has the caller finished what they wanted to say, rather than stopping mid-sentence?")
+# About the text, not intent ("finished what they wanted to say" got confident wrong answers on complaints and
+# trailing commas). Speech recognition marks pauses with "..." and keeps repeated words; neither means unfinished.
+COMPLETE = Question(
+    "complete", "yes_no",
+    "Ignoring pauses written as '...', repeated words and fillers such as 'um', does the caller's message end with a "
+    "complete sentence or question, rather than stopping partway through one, for example on 'and', 'the', "
+    "'because' or a comma?",
+)
 TURN_NEED = Question(
     "turn_need", "choice", "What must the scheduling agent do before it can reply to the caller?",
     ("answer_now", "lookup", "availability", "change_booking", "clarify", "human"),

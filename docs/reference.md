@@ -10,6 +10,16 @@ Last updated 2026-12-08. How the agent works and why, how to run and debug it, w
   - the T5 phrases changed to "Sorry for the delay." / "Thanks for waiting.";
   - the background-speech line in HOW YOU LISTEN and the neutral cut-off note wording (§7), not yet tried on a call;
   - the complaints line in HOW YOU LISTEN (§7, 2026-12-09), not yet tried on a call;
+  - agent profiles (2026-12-11): `AGENT_PROFILE` picks the agent (§9). HOW YOU TALK / LISTEN / HONESTY moved into a shared block, `llm/conversation_rules.py`; the scheduling prompt's text is unchanged. A second profile, `car_finance` (Carla), is a conversational rewrite of a customer's scripted prompt, run with mock tools. First car finance call 12-14 12:06 (§12);
+  - template fixes from that call (2026-12-14), for every agent, not yet tried on a call:
+    - four shared prompt lines and a `call_reason` (§7);
+    - the greeting in history;
+    - interrupted controller lines and greeting trimmed (T10);
+    - the T13 wording, and `SILENCE_MS` 5000 → 7000;
+    - "Hmm" and "Umm" removed from `FILLERS`;
+    - `RULES_FIRST`;
+    - the `complete` question reworded (§6);
+    - the car finance greeting shortened and Step 1 split.
   - this docs refactor, which replaces `debugging-handoff.md`, `turn-controller.md`, `voice-agent-framework.md`, `project.md` and the skill plan.
 - **Not yet seen on a call:**
   - the T0 filler;
@@ -63,6 +73,8 @@ Last updated 2026-12-08. How the agent works and why, how to run and debug it, w
 | Main model | Understanding, tool use, wording, tone, honesty | Decide turn-taking; announce that it's checking |
 | Tools | Facts, returned as plain meanings | Return raw storage values |
 
+**Agent profiles** (`AGENT_PROFILE`, [profiles.py](../src/profiles.py)) choose what the agent says and does: greeting, system prompt, tools, and whether the caller is looked up at call start. `scheduling` is the default; `car_finance` (Carla) is a second profile with mock tools. The turn controller, decision model and shared talking and listening rules are the same for every profile.
+
 ### Design decisions
 | Decision | Why |
 |---|---|
@@ -83,8 +95,9 @@ Rejected:
 
 1. **`POST /incoming-call`** ([call_controller.py](../src/twilio/call_controller.py)) returns `<Connect><ConversationRelay>` TwiML built by `_relay_attrs()`.
    - The `/action` reconnect on error 64105 uses the same function, so a reconnect sounds and listens the same.
+   - The greeting comes from the active profile (`profile.greeting`). On the first connection it's also recorded as the first agent message (`controller.greeting_played`), so the model knows what the caller has heard.
    - Greeting: "Hello. I am the scheduling assistant. How can I help you today?"
-2. **Twilio opens `wss://<DOMAIN>/ws`** → `handle_relay_websocket` ([websocket_receiver.py](../src/twilio/websocket_receiver.py)). It sets up the call span, the session and the `TurnTimeline`. While the greeting plays it starts:
+2. **Twilio opens `wss://<DOMAIN>/ws`** → `handle_relay_websocket` ([websocket_receiver.py](../src/twilio/websocket_receiver.py)). It sets up the call span, the session and the `TurnTimeline`, and puts the greeting in history as the first agent message (`controller.greeting_played`), so the model knows what the caller has heard. While the greeting plays it starts:
    - the decision-client warm-up;
    - the main-model warm-up (`llm_service.warm()`, one tiny request);
    - the caller lookup (`load_caller_context`: `lookup_patient` then `get_patient_appointments` → `state.caller_context`).
@@ -112,8 +125,9 @@ Not involved in turn-taking:
 Code map:
 - `decision/`: `client.py` (`HttpDecisionClient`, `NullClient`), `policy.py` (questions, thresholds, ladders, heard-text helpers), `phrases.py` (everything said or instructed without the LLM).
 - `orchestration/`: the controller and the turn.
-- `llm/`: the model client, the system prompt, and the bridge's translator.
-- `tools/`: the tools and their registry.
+- `llm/`: the model client; the shared HOW YOU TALK / LISTEN / HONESTY block (`conversation_rules.py`); the scheduling prompt (`system_prompt.py`); the car finance prompt (`car_finance_prompt.py`, with the customer's original kept as `car_finance_prompt_original.txt`); and the bridge's translator.
+- `profiles.py`: what `AGENT_PROFILE` selects: greeting, prompt builder, tools, and whether the caller is looked up at call start.
+- `tools/`: the scheduling tools and their registry; `car_finance_mocks.py` holds the car finance agent's mock tools (`end_call_without_callback`, `handoff`, `TransferToAgent`). The mocks log and return success: nothing is spoken, and the call isn't ended or transferred.
 - `twilio/`: routes, the WebSocket loop, the sender, the timeline and the bridge.
 - `session/`, `events/`: sessions by callSid; pub/sub to the UI.
 - `db/`: SQLite repositories.
@@ -125,7 +139,7 @@ One turn runs at a time, each with its own interrupt flag.
 
 | # | Situation | What happens | Why / evidence |
 |---|---|---|---|
-| T0 | Caller prompt starts a turn | A filler from `FILLERS` ("Uh-huh.", "Okay.", "One moment.", rotated in order) is sent at once as its own utterance (`last: true`), before the main model starts. It has no bearing on the turn: it doesn't commit it (a caller carrying on still merges, T8), isn't in history or the turn's sent text, and an interrupt of it is ignored. Not sent while earlier agent audio plays or waits to play (so not on most T9 turns), or after keypad digits. A merged restart gets the next one. | Fills the wait (caller wait was 1.1–1.9 s) without waiting for the decision model. Added 2026-12-08, not yet tried live. |
+| T0 | Caller prompt starts a turn | A filler from `FILLERS` (short acknowledgements such as "Okay.", "Right.", "Got it.", rotated in order; "Hmm" and "Umm" removed 12-14: before "Why are you calling me?" and a complaint they sounded evasive and unsure) is sent at once as its own utterance (`last: true`), before the main model starts. It has no bearing on the turn: it doesn't commit it (a caller carrying on still merges, T8), isn't in history or the turn's sent text, and an interrupt of it is ignored. Not sent while earlier agent audio plays or waits to play (so not on most T9 turns), or after keypad digits. A merged restart gets the next one. | Fills the wait (caller wait was 1.1–1.9 s) without waiting for the decision model. Added 2026-12-08; first heard on the 12-08 15:40 call. |
 | T1 | Final prompt arrives | The main model starts at once. One decision-model request (4 questions, `DECISION_DEADLINE_MS`) runs alongside it from `TurnHooks.first_output`. The model's first output (text or tool call) is held until the answer is in. A late or failed answer means defaults (no hold, no acknowledgement, no repair, booking allowed). Outcome: `decision.outcome` = answered / late / error / cutoff / off. | See design decisions. |
 | T2 | Caller confidently not finished (`complete` = no) | The first output is held `HOLD_MS` (400) while the model keeps working. A prompt in that time cancels and merges (T8). A merged fragment isn't held again. | Was 800 ms until 12-04: a wrong hold on a trailing comma took a wait to 3.1 s (12-04 17:39). With Flux every hold so far was wrong or too short (open issue 1). |
 | T3 | "Okay"/"mm-hm" while a turn is still working | Dropped. Not dropped after a cut-off (it goes to the main model with the cut-off note, T10) or during a T2 hold (it continues the fragment). | After a cut-off, "okay" means "go on". |
@@ -135,10 +149,10 @@ One turn runs at a time, each with its own interrupt flag.
 | T7 | 2.5 s of dead air mid-turn | One "still checking" line. Counted only while agent audio is off and no sent text waits to play. | Before 12-04 it counted from the last text sent, so it fired while audio was still playing, right before the answer. |
 | T8 | New prompt; the running turn hasn't spoken or used a tool | Cancel it, merge the texts, restart (the decision model is asked again). | Flux can split one thought into several prompts. |
 | T9 | New prompt; the running turn has committed | Queued, merged, run after the current turn. The decision answer is reused unless queued prompts merged. | |
-| T10 | Caller interrupts | History keeps only what was heard (`policy.heard_part`). On the caller's next turn only, a cut-off note (heard / not heard, ending "Respond to what the caller says now. Repeat what they missed only if it still matters.") sits just before the caller's words. If the cut-off audio came from an earlier round of the turn (an opener or acknowledgement), the answering round still speaks. | Note before the caller's words: 12-02 15:22, the model ignored new content when the note came last. Last sentence: 12-04 17:39, the model repeated its unheard sentence instead of answering a complaint. |
+| T10 | Caller interrupts | History keeps only what was heard (`policy.heard_part`), of a turn or of a line spoken outside one (greeting, silence prompt, replay; since 12-14). On the caller's next turn only, a cut-off note (heard / not heard, ending "Respond to what the caller says now. Repeat what they missed only if it still matters.") sits just before the caller's words. If the cut-off audio came from an earlier round of the turn (an opener or acknowledgement), the answering round still speaks. | Note before the caller's words: 12-02 15:22, the model ignored new content when the note came last. Last sentence: 12-04 17:39, the model repeated its unheard sentence instead of answering a complaint. Lines outside a turn: 12-14 12:06, the silence prompt was cut off at "Sorry,", history said it was all heard, and the model took "Okay. But…" as a yes to it. |
 | T11 | No prompt within 3 s of an interrupt | Replay: "Sorry, as I was saying. <cut-off sentence from its start>". | Open issue 2 (code replay vs a model turn). |
 | T12 | Agent audio finishes | Deferred work (SMS, hand-off, hang-up), then the silence timer. | |
-| T13 | 5 s of caller silence | Re-ask the last question, then nudge, then goodbye and end the call. | |
+| T13 | 7 s of caller silence | Re-ask the last question as it was (or "Are you still there?"), then nudge, then goodbye and end the call. | 12-14 12:06: at 5 s, "Sorry, I didn't catch that. Is now a good time for you?" started as a wary caller was about to answer ("You're talking over me"), and nothing had been said to not catch. |
 | T14 | Book, reschedule or cancel called | Refused when the decision model says the caller didn't confirm, or the transcript looks misheard. Unknown → allowed. | Blocking on unknown would loop with no decision model; the prompt's confirmation rule still applies. |
 | T15 | `send_sms` called | Sent after the agent finishes speaking, or at hang-up. | |
 | T16 | Max LLM rounds, or a hand-off | `end_session` with handoff data, after the hand-off line has played. `/action` enqueues to Flex if `TWILIO_FLEX_WORKFLOW_SID` is set, otherwise hangs up. | |
@@ -167,7 +181,7 @@ Clef-flash (Cloudflare) and Jev (TypeSafe) share one wire format in [client.py](
   - **Noisy log:** a late request that then fails logs a harmless "exception in shielded future" traceback (open issue 6).
 
 The four questions ([policy.py](../src/decision/policy.py) `HOT_PATH`), acted on only at p ≥ `DECISION_THRESHOLD`:
-- **`complete`** (yes/no): has the caller finished? → T2.
+- **`complete`** (yes/no): does the message end with a complete sentence or question, ignoring "..." pauses, repeated words and fillers? → T2. Asked about the text since 12-14. Before that it asked whether the caller had "finished what they wanted to say", and gave confident wrong answers: 0.90 / 0.91 not finished on finished sentences (12-02, 12-04), 0.84 finished when the caller carried on (12-09), 0.85 not finished on a disfluent complaint (12-14). Text can't show prosody or pause length, and Flux has already judged the end of turn from the audio, so it may stay a weak signal (open issue 1).
 - **`turn_need`** (answer_now, lookup, availability, change_booking, clarify, human) → T5.
 - **`response`** (answered, confirmed, declined, asked_something_else, backchannel, no_question_pending) → T3, T14.
 - **`clarity`:**
@@ -214,6 +228,14 @@ On the 12-07 calls nothing was confident enough to change behaviour.
    - **don't say you're checking.** The system does that. On 12-04 17:06 the model's own "Let me check your information… One moment, please." put 8 s of preamble in front of an answer that was ready at 3.2 s.
    - **background speech** (12-08 15:40): a message that doesn't fit and doesn't seem meant for the agent isn't answered; the agent carries on from where it was, or asks one short question if it might be the caller. On that call "White." and "Are you asking me in the kitchen?" interrupted the agent; Jev said `misheard` at 0.55 / 0.46, below threshold, and the misheard ladder's "did you say…?" would have been the wrong response anyway. The cut-off note now says "Your previous reply was interrupted" instead of "The caller cut off…", so it no longer tells the model that the interruption was the caller.
    - **complaints** (from §14.2, added 2026-12-09): acknowledge once in its own words ("I'm sorry you didn't get a reminder."), say plainly what it can and can't do, offer the next step, don't argue. On 12-07 10:45 and 12-09 13:12 the reminder complaint got the facts but no acknowledgement ("…so I can't say.").
+   - **from 12-14 12:06 (car finance),** in the shared block for every agent:
+     - after the greeting, say "we", not the organisation's name;
+     - a yes followed by "but", a complaint or a question isn't a yes;
+     - don't repeat what the caller has already heard (name, organisation, a disclosure);
+     - "you're talking over me" means apologise briefly and let them speak;
+     - an optional `call_reason`, for agents that place calls, answers "why are you calling?".
+
+     On that call the agent introduced itself again twice in answer to "Why are you calling me?", said the company name three times in 30 s, and took "Okay. But… you're talking over me." as consent.
 3. **WHAT YOU ALREADY KNOW ABOUT THE CALLER,** from the call-start lookup. When it's present, "always call `lookup_patient` first" is left out.
 
 Known problems:
@@ -229,6 +251,16 @@ Known problems:
 - The block includes `appointment_id` / `provider_id` so the model can change a booking without another lookup; HOW YOU TALK stops them being read out.
 - A failed or slow lookup leaves the block out; the tools stay available.
 - The call-start lookups aren't counted in `call.tools_used`.
+
+**Shared talking and listening rules** ([conversation_rules.py](../src/llm/conversation_rules.py)): HOW YOU TALK, HOW YOU LISTEN and HONESTY, used by every profile. Options: `person` ("caller" or "customer"), `complaint_example`, and `call_reason` (for agents that place calls, the answer to "why are you calling?"). `RULES_FIRST` moves the block before the script. The scheduling prompt differs from its earlier text only by the lines added 12-14: "say we", a yes followed by "but" isn't a yes, don't repeat what was heard, and "talking over me" means stop and listen.
+
+**Car finance profile** ([car_finance_prompt.py](../src/llm/car_finance_prompt.py)): a conversational rewrite of a customer's scripted prompt (original kept as `car_finance_prompt_original.txt`).
+- Same flow and limits: consent, the FCA disclosure and vehicle question, the licence check, then hand-off or callback.
+- Only the FCA facts are fixed; the wording is the agent's own.
+- Code works out the branches, so the prompt holds only the one that applies: a transfer is possible on outbound, or inbound when `CAR_FINANCE_HANDOFF_AVAILABLE` is true; a licence is on file unless `CAR_FINANCE_LICENCE_TYPE` is empty or "unknown".
+- Tools are mocks ([car_finance_mocks.py](../src/tools/car_finance_mocks.py)): `end_call_without_callback`, `handoff`, `TransferToAgent`. They log and return success; nothing is transferred or ended, so the test caller hangs up.
+- Left out of the customer's original: the verified-identity handback (nothing sends it), `callback_offer_pending`, and the silence rules (the controller owns them).
+- The greeting and the call reason are placeholders until the customer's real welcome is known.
 
 ## 8. ConversationRelay facts
 
@@ -269,9 +301,12 @@ Known problems:
 | `DECISION_DEADLINE_MS` | 120 | Off the critical path since 12-07, so it could be ~800 at no cost (open issue 8) |
 | `DECISION_THRESHOLD` | 0.8 | |
 | `FILLER` | `true` | T0 on/off. Phrases: `FILLERS` in phrases.py |
+| `AGENT_PROFILE` | `scheduling` | `scheduling` or `car_finance` (`profiles.py`). Read at startup, so a change needs a restart |
+| `CAR_FINANCE_DIRECTION` / `CAR_FINANCE_HANDOFF_AVAILABLE` / `CAR_FINANCE_LICENCE_TYPE` | `inbound` / `false` / `Full UK Driving Licence` | Runtime values for `car_finance`, set by hand for testing. A transfer is possible on outbound, or on inbound with handoff available; the prompt carries only the branch that applies. `""` or `unknown` means no licence on file |
 | `OPENER_LAST` | `false` | `true` plays the opener as its own utterance; `false` lets the reply flow on |
 | `HOLD_MS` | 400 | T2 (800 until 12-04; check `.env` doesn't still say 800) |
-| `INTERRUPT_RECOVERY_MS` / `SILENCE_MS` / `STILL_CHECKING_MS` / `KEYPAD_GAP_MS` | 3000 / 5000 / 2500 / 2500 | T11 / T13 / T7 / keypad |
+| `INTERRUPT_RECOVERY_MS` / `SILENCE_MS` / `STILL_CHECKING_MS` / `KEYPAD_GAP_MS` | 3000 / 7000 / 2500 / 2500 | T11 / T13 (5000 until 12-14) / T7 / keypad |
+| `RULES_FIRST` | `false` | `true` puts the shared HOW YOU TALK / LISTEN / HONESTY block before the agent's script instead of after it, to compare on calls |
 
 ## 10. Tracing and Phoenix
 
@@ -353,6 +388,7 @@ Standard library only; the user runs them.
 | 12-04 17:39 | `d6399616eb384bf7ab92bfca415452d9` | Jev, Flux, hold 800 | Barge-in lost "why didn't you call me"; the cut-off note made the model repeat itself; a wrong hold took the wait to 3.1 s → note wording, hold 400 |
 | 12-07 09:40 | `e55583ec04a5a1cb08c8a58e549a49dd` | + listen/honesty | Complaint answered honestly but in 10 s; missed appointment read as current; first answer took 3 rounds → HOW YOU TALK, missed rule, caller context |
 | 12-07 10:45 | `2c61e6bdc4f774c8e144b29f0cb082dd` | + how-you-talk, caller context, Jev in parallel, label descriptions | First answer in one round, heard at 1.85 s; reminder answer honest but no acknowledgement of the complaint; Flux split one thought into three prompts, unheard replies dropped cleanly; Jev late on turn 1 (~110 ms event-loop block) → main-model warm-up. Caller wait 1.14–1.85 s. |
+| 12-14 12:06 | `f84a1a83ca69d4d0148c581c4a0db3ae` | `car_finance`, Jev, 12 s placeholder greeting | Caller acted wary ("Why are you calling me?"). The agent answered twice by introducing itself again, said the company name three times, and spoke for 5.6–6.8 s per reply. The 5 s silence prompt started as the caller was about to speak and was cut off at "Sorry,", but history recorded all of it, so "Okay. But… you're talking over me." was taken as consent and the disclosure started. The caller hung up. Jev `complete` no at 0.85 on a finished complaint (hold 400 ms) → template fixes (§1, §7, T10, T13, §6) |
 
 Typical latency:
 - main-model first token 0.8–1.5 s (a tool round adds ~1 s);
@@ -362,7 +398,7 @@ Typical latency:
 ## 13. Open issues
 
 ### Waiting on the user
-1. **T2 hold and the `complete` question:** keep them? The user wants to test Jev's confidence with a non-Flux model first. With Flux every hold was wrong or too short, though since 12-07 a wrong hold costs little.
+1. **T2 hold and the `complete` question:** reworded 12-14 to ask about the text, not intent. Next: build a labelled set of turns from local traces (a prompt followed by another prompt within about 2 s before the agent spoke = unfinished; an answered turn with no carry-on = finished), and check the new wording against it. Replaying through Jev needs approval. Keep them? The user wants to test Jev's confidence with a non-Flux model first. With Flux every hold was wrong or too short, though since 12-07 a wrong hold costs little.
 2. **T11:** keep the code replay, or run a model turn with the cut-off note (more natural, 1–2 s slower)?
 3. **The decision model:** does it stay in the hot path at all, and Clef or Jev? A fair comparison needs a Zscaler bypass.
 4. **Config cleanup:**
@@ -379,7 +415,7 @@ Typical latency:
    - make one call with `DECISION_PROVIDER=none` and one with `jev` on the same script, and compare.
 8. **Raise `DECISION_DEADLINE_MS`** to ~800.
 9. **Flux splitting one thought into several prompts** (12-07 10:45: one reply was sent 0.47 s before the caller resumed). `EOT_THRESHOLD` / `SPEECH_TIMEOUT` would change this; it's a turn-taking decision.
-10. **T5 after a filler:** skip it if the first T0 call shows it follows with little delay.
+10. **Fillers:** "Hmm" and "Umm" were removed on 12-14 (they sounded evasive before a "why are you calling" and unsure before a complaint). "Uh-huh." after a yes/no question sounded like a yes on 12-09 and was removed earlier too. Still open: skip the filler after questions and greetings, and T5 after a filler (skip it if the first T0 call shows it follows with little delay).
     - Also check on that call whether "Uh-huh." sounds like a "yes" after a yes/no question ("Can I book Tuesday?" → "Uh-huh." → "Tuesday's full"). The risk was accepted to try it. The fallback is to drop it from `FILLERS`.
 11. **T6 openers by tool, not by Jev's guess** (agreed in reasoning, not built).
     - When T6 fires, the model has already chosen the tool: `ToolCallStart.name` is known. Today that name isn't passed to `tool_round_opener`, so the opener uses Jev's `opener_kind`, which is usually missing when T6 is the one speaking.
@@ -394,6 +430,9 @@ Typical latency:
 13. **Duplicate appointment row** in `scheduling.db`.
 14. **Identity before details:** with caller context, the agent can mention appointments or the name before the caller says who they are.
 15. **The §14 proposal:** decisions in §14.8.
+16. **Car finance, before a real test:** real tools that end or transfer the call; the customer's real welcome; a car finance `turn_need` question (Jev's labels are for scheduling); no T6 opener before a tool that ends or transfers; a UK voice.
+17. **"Same doctor?" (12-09):** the model said the caller didn't have to see the same doctor. No tool or prompt line says this. The clinic's rule is needed (asked, not answered).
+18. **Queued prompts aren't marked as queued** to the model. A flag on the queued entry plus a line in the cut-off note was proposed, not approved.
 
 ### Investigating
 - **12-03 13:48 (call `CA763f45618caeb0d60ba0035572a0fd0c`): Twilio stopped hearing the caller.**
@@ -410,7 +449,7 @@ Typical latency:
 - **OpenAI's idle timeout** is unknown. If it's shorter than our 120 s keep-alive, those turns reconnect as before.
 
 ### Known limitations (noticed, not changed)
-- **Controller lines outside a turn** (silence prompts, replays) aren't `VoiceTurn`s. They appear only as `controller spoke` events, and interrupts of them are ignored.
+- **Controller lines outside a turn** (silence prompts, replays) aren't `VoiceTurn`s. They appear only as `controller spoke` events (and `controller line cut off` when interrupted).
 - **A T8 merge deletes everything added to history** after the cancelled turn started, including a status-callback message in that window.
 - **`heard_part` matches on the agent message's first 20 characters.** If the utterance also holds earlier text and the caller heard fewer than 20 characters, the heard words are dropped. Low impact. A fix was offered, not approved.
 - **If Twilio never plays text we sent,** T7 stays off for the rest of that turn.
@@ -419,7 +458,7 @@ Typical latency:
 
 ## 14. Proposed, not built
 
-A reusable framework for any phone agent: an application supplies only a profile and tools. Written 2026-12-03 after the 16:27 call. Every part changes what callers experience, so each needs approval before it's built. Already built from it: HOW YOU TALK / LISTEN / HONESTY, two domain rules, the tool contract, caller context, `clarity` and its ladders, label descriptions, the decision model in parallel, the complaints line (§14.2, 2026-12-09).
+A reusable framework for any phone agent: an application supplies only a profile and tools. Written 2026-12-03 after the 16:27 call. Every part changes what callers experience, so each needs approval before it's built. Already built from it: HOW YOU TALK / LISTEN / HONESTY, two domain rules, the tool contract, caller context, `clarity` and its ladders, label descriptions, the decision model in parallel, the complaints line (§14.2, 2026-12-09). A first cut of the layering is built: `profiles.py` plus the shared block `conversation_rules.py` (2026-12-14).
 
 ### 14.1 Layers
 | Layer | Contents | Per application? |

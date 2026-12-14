@@ -20,7 +20,7 @@ caller's words, and the main LLM (conversation_graph) only understands and words
   T7  dead air mid-turn (agent audio off, nothing waiting to play) for a while → one "still checking" line
   T8  new prompt while the running turn hasn't spoken or used a tool → cancel it, merge, restart
   T9  new prompt while the running turn has committed → queue it, run it after
-  T10 interrupt → history keeps only what the caller heard
+  T10 interrupt → history keeps only what the caller heard (of a turn, or of a line spoken outside one)
   T11 no prompt within the recovery window after an interrupt → replay the cut-off sentence
   T12 agent audio finished → run after-speaking work (SMS, hand-off, hang-up), start the silence timer
   T13 silence → re-ask, nudge, then say goodbye and end the call
@@ -160,6 +160,8 @@ class TurnController:
         self._queued: tuple[str, Any, policy.TurnDecision | None] | None = None  # decision None: ask again (merged)
         self._pending_prompts = 0
         self._cut_off: tuple[str, str] | None = None  # (agent message, part heard): for the next turn's note or T11
+        # The last line spoken outside a turn (greeting, silence prompt, replay): an interrupt trims it like a turn (T10)
+        self._said: ConversationMessage | None = None
         self._after_speaking: list[Callable[[], Awaitable[Any]]] = []
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -174,6 +176,12 @@ class TurnController:
         self._caller_confirmed: bool | None = None
         self._digits: list[str] = []
         self._ended = False
+
+    def greeting_played(self, text: str) -> None:
+        """The welcome greeting (TwiML) is playing. It goes into history, so the model knows what the caller has
+        already heard, and an interrupt of it trims it to what was heard (T10)."""
+        self._said = ConversationMessage(role="assistant", content=text)
+        self._state.messages.append(self._said)
 
     # ── relay events (called from the receive loop; never block) ────────────
 
@@ -204,7 +212,10 @@ class TurnController:
         if active:
             active.interrupted.set()
         target = active or self._last
-        if target is None or target.heard is not None:
+        if target is None:  # the audio was a line spoken outside a turn
+            self._cut_off_said(utterance or "")
+            return
+        if target.heard is not None:
             return
         target.heard = utterance or ""
         if target.task and target.task.done():
@@ -328,6 +339,7 @@ class TurnController:
         """Start the main model now. `decision` None: the turn asks the decision model alongside it (T1)."""
         self._cancel_timer("silence")
         cut_off_note = self._take_cut_off_note()  # the caller has taken the floor: nothing left to replay (T11)
+        self._said = None  # later interrupts are about this turn's audio
         if cut_off_note:
             voice.span.set_attribute("controller.cut_off_note", cut_off_note)
         turn = _Turn(text, voice, len(self._state.messages), decision=decision, allow_hold=allow_hold)
@@ -490,16 +502,34 @@ class TurnController:
                     if msgs[i].role == "assistant" and not msgs[i].content.startswith(_TOOL_CALLS_PREFIX)), None)
         if idx is None:
             return
-        full = msgs[idx].content
-        heard = policy.heard_part(full, turn.heard)
-        if heard == full.strip():
+        heard = self._keep_heard(idx, turn.heard)
+        if heard is not None:
+            turn.voice.span.set_attribute("turn.history_heard_only", heard)
+
+    def _cut_off_said(self, utterance: str) -> None:
+        """T10 for a line spoken outside a turn: history keeps what was heard, the rest goes to the next turn's note."""
+        said, self._said = self._said, None
+        idx = next((i for i, m in enumerate(self._state.messages) if m is said), None) if said else None
+        if idx is None:
             return
+        if self._keep_heard(idx, utterance) is not None:
+            trace.get_current_span().add_event("controller line cut off", {"heard": utterance})
+            self._set_timer("interrupt_recovery", self._s.interrupt_recovery_s, lambda: self._spawn(self._recover()))
+
+    def _keep_heard(self, idx: int, utterance: str | None) -> str | None:
+        """History keeps only what was heard of the agent message at `idx`; the full text and the heard part are kept
+        for the next turn's cut-off note or the T11 replay. Returns the heard part, or None if all of it was heard."""
+        msgs = self._state.messages
+        full = msgs[idx].content
+        heard = policy.heard_part(full, utterance)
+        if heard == full.strip():
+            return None
         if heard:
             msgs[idx] = ConversationMessage(role="assistant", content=heard + "...")
         else:
             del msgs[idx]
         self._cut_off = (full, heard)
-        turn.voice.span.set_attribute("turn.history_heard_only", heard)
+        return heard
 
     def _round_starting(self, turn: _Turn) -> None:
         """Before each LLM request of a turn. An interrupt during an earlier round cut off that round's audio
@@ -583,9 +613,10 @@ class TurnController:
 
     async def _say(self, text: str) -> None:
         """Speak a complete utterance outside any LLM turn and record it as said."""
-        self._last = None  # an interrupt of this utterance has no turn history to trim
+        self._last = None  # not a turn: an interrupt of it trims self._said instead
         await self._sender.speak(text, last=True)
-        self._state.messages.append(ConversationMessage(role="assistant", content=text))
+        self._said = ConversationMessage(role="assistant", content=text)
+        self._state.messages.append(self._said)
         self._timeline.remember_agent_text(text)
         event_bus.publish(TranscriptEvent(call_sid=self._state.call_sid, role="assistant", text=text))
         trace.get_current_span().add_event("controller spoke", {"text": text})

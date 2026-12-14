@@ -13,9 +13,9 @@ from src.events.event_bus import event_bus
 from src.events.event_types import TranscriptEvent
 from src.events.event_types import ToolCallEvent as ToolCallUIEvent
 from src.llm.llm_service import stream_completion, TextToken, ToolCallEvent, ToolCallStart
-from src.llm.system_prompt import build_system_prompt
 from src.models.session import ConversationMessage, SessionState
 from src.models.tools import ToolResult
+from src.profiles import profile
 from src.tools.registry import tool_registry
 from src.twilio.relay_sender import ConversationRelaySender
 from src.twilio.turn_timeline import VoiceTurn
@@ -67,7 +67,7 @@ def _build_messages(state: SessionState, note: str | None = None,
     `note` is added as a system message directly before the `before` message.
     """
     results = {m.tool_call_id: m.content or "" for m in state.messages if m.role == "tool" and m.tool_call_id}
-    messages = [{"role": "system", "content": build_system_prompt(state.language, state.caller_context)}]
+    messages = [{"role": "system", "content": profile.build_prompt(state)}]
     for m in state.messages:
         if note and m is before:
             messages.append({"role": "system", "content": note})
@@ -207,7 +207,7 @@ async def _run_turn(
 ) -> None:
     caller_words = ConversationMessage(role="user", content=user_text)
     _add(state, turn, caller_words)
-    tools = tool_registry.get_openai_schema()
+    tools = profile.tools.get_openai_schema()
     spoke = False  # the model (or a tool opener) has said something this turn; an acknowledgement doesn't count
     gated = False  # hooks.first_output has run (once per turn, on the first round)
 
@@ -303,7 +303,7 @@ async def _run_turn(
             }) as tool_span:
                 tool_started = time.perf_counter()
                 try:
-                    result = await hooks.gate_tool(tc.name, tc.arguments) or await tool_registry.run(tc.name, tc.arguments, state)
+                    result = await hooks.gate_tool(tc.name, tc.arguments) or await profile.tools.run(tc.name, tc.arguments, state)
                 finally:
                     turn.add_tools_ms((time.perf_counter() - tool_started) * 1000)
                 result_json = json.dumps(result.model_dump())

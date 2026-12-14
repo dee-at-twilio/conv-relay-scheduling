@@ -4,6 +4,7 @@ from fastapi import APIRouter, Request, Response
 from twilio.twiml.voice_response import VoiceResponse, Connect
 
 from src.config import config
+from src.profiles import profile
 from src.session.session_manager import session_manager
 
 logger = logging.getLogger(__name__)
@@ -12,7 +13,6 @@ router = APIRouter()
 _RECONNECT_ERROR_CODE = 64105
 # Speaker + playback events let tracing measure STT and TTS latency (see src/twilio/turn_timeline.py)
 _RELAY_EVENTS = "speaker-events tokens-played"
-_WELCOME_GREETING = "Hello. I am the scheduling assistant. How can I help you today?"
 
 
 def _relay_attrs() -> dict:
@@ -57,11 +57,11 @@ async def incoming_call():
     response = VoiceResponse()
     connect = Connect(action=config.http_url + "/action")
     relay = connect.conversation_relay(
-        welcome_greeting=_WELCOME_GREETING,
+        welcome_greeting=profile.greeting,
         **_relay_attrs(),
     )
     # Echoed back in the setup message so tracing knows what the agent said before the first turn
-    relay.parameter(name="welcome_greeting", value=_WELCOME_GREETING)
+    relay.parameter(name="welcome_greeting", value=profile.greeting)
     response.append(connect)
     logger.info("incoming-call → ConversationRelay ws=%s", config.ws_url)
     return Response(content=str(response), media_type="application/xml")
