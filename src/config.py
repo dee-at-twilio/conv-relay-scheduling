@@ -48,6 +48,7 @@ class AppConfig(BaseSettings):
     speech_timeout: str = ""  # ms (600–5000) or "auto"; with Flux, the longest silence before the turn ends (3000)
     ignore_backchannel: bool = False  # true: "yeah", "uh-huh", "okay" don't interrupt the agent (Twilio: false)
     echo_prompt_filtering: bool = True  # the agent's own voice picked up by the caller's mic isn't transcribed
+    stt_hints: bool = True  # send the profile's `hints` (words to favour); not yet tried with Flux
 
     # Turn controller (src/orchestration/turn_controller.py)
     decision_provider: str = "none"  # "none" = no decision model (defaults everywhere) | "clef" | "jev"

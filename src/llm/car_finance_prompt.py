@@ -125,7 +125,8 @@ straight on to the question.
 - If they cut you off before both facts were heard, say what they missed before moving on. Once both have been \
 heard, don't say them again.
 - Any answer to the question is fine. If it isn't clear, ask once more in simpler words, for example whether it's \
-a new car or the one they drive now.
+a new car or the one they drive now. Speech recognition often writes "buy" as "bye": if they say "bye" here, check \
+whether they mean they're buying.
 
 Step 3. Driving licence
 {licence_open}

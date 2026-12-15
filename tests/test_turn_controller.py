@@ -420,6 +420,40 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(self.sender.end_calls, [])
 
+    async def test_T14_short_reply_to_a_question_gets_the_sound_alike_check(self):
+        # 12-15 11:48: "buy a car, or refinance?" → "Bye." → a call-back offer, with no tool call for the gate to see
+        c = self.make()
+        c.greeting_played("Are you looking to buy a car, or refinance the one you have?")
+        self.graph.behaviours["Bye."] = reply("", tool="end_call_without_callback")
+        c.on_prompt("Bye.")
+        await settle()
+        self.assertEqual(self.graph.calls[0].hooks.directive, phrases.SOUND_ALIKE_CHECK)
+        self.assertEqual(self.graph.gate_results, [None])  # one warning per turn: already given
+
+    async def test_T14_end_call_refused_once_when_the_reply_seemed_to_answer(self):
+        # 12-14 12:48: "Bye." → end_call_without_callback
+        c = self.make(FakeDecider({"Bye.": {"response": ("answered", 0.9)}}))
+        c.greeting_played("Are you looking to buy a car, or refinance the one you have?")
+
+        async def ends_twice(graph, state, sender, voice, hooks):
+            graph.gate_results.append(await hooks.gate_tool("end_call_without_callback", {"reason": "not_interested"}))
+            graph.gate_results.append(await hooks.gate_tool("end_call_without_callback", {"reason": "not_interested"}))
+        self.graph.behaviours["Bye."] = ends_twice
+        c.on_prompt("Bye.")
+        await settle()
+        self.assertIsNone(self.graph.calls[0].hooks.directive)
+        refused, allowed = self.graph.gate_results
+        self.assertEqual(refused.error, phrases.CHECK_BEFORE_ENDING)
+        self.assertIsNone(allowed)  # the model looked again and still meant it: same turn, no extra question
+
+    async def test_T14_goodbye_with_no_question_pending_ends_the_call(self):
+        c = self.make()
+        c.greeting_played("That's everything I need, thanks.")
+        self.graph.behaviours["Bye."] = reply("", tool="end_call_without_callback")
+        c.on_prompt("Bye.")
+        await settle()
+        self.assertEqual(self.graph.gate_results, [None])
+
     async def test_T14_unknown_confirmation_is_not_blocked(self):
         c = self.make()  # no decision model
         self.graph.behaviours["yes"] = reply("Booked.", tool="schedule_appointment")
@@ -453,7 +487,8 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
             c.on_prompt(f"mumble {i}")
             await settle()
         directives = [call.hooks.directive for call in self.graph.calls]
-        self.assertEqual(directives, [None, phrases.REPAIR_DIRECTIVES["readback"],
+        # The first is a short reply to the greeting's question, with no repair step yet (T14 sound-alike check)
+        self.assertEqual(directives, [phrases.SOUND_ALIKE_CHECK, phrases.REPAIR_DIRECTIVES["readback"],
                                       phrases.REPAIR_DIRECTIVES["choices"], phrases.REPAIR_DIRECTIVES["keypad"]])
         c.on_prompt("mumble 4")
         await settle()
@@ -483,6 +518,23 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(first, phrases.OPENERS["tool"])
         self.assertIsNone(hooks.tool_round_opener())
         hold.set()
+
+    async def test_T6_no_opener_before_a_tool_that_plays_its_own_line(self):
+        c = self.make()
+        hold = asyncio.Event()
+        self.graph.behaviours["a"] = reply("", after=hold)
+        c.on_prompt("a")
+        await settle()
+        hooks = self.graph.calls[0].hooks
+        self.assertIsNone(hooks.tool_round_opener("end_call_without_callback"))
+        self.assertIn(hooks.tool_round_opener("lookup_patient"), phrases.OPENERS["tool"])  # not used up
+        hold.set()
+
+    async def test_T5_no_acknowledgement_when_the_profile_has_none(self):
+        c = self.make(FakeDecider({"when did I do that": {"turn_need": ("lookup", 0.95)}}), acknowledgements=False)
+        c.on_prompt("when did I do that")
+        await settle()
+        self.assertEqual(self.sender.spoken, ["Sure."])
 
     async def test_T7_still_checking_once(self):
         hold = asyncio.Event()

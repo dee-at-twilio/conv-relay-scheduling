@@ -48,9 +48,11 @@ REPAIR_DIRECTIVES = {
 # The caller's words may have been transcribed wrongly (clarity = misheard). Check, never drop: the turn still goes to
 # the main model, which has the whole conversation to make a best guess.
 MISHEARD_DIRECTIVES = {
-    "check": "The transcript of the caller's words may be wrong, for example because of background noise. If you can "
-             "guess what they meant, check it with one short yes or no question. Otherwise ask them to say it again. "
-             "Don't act on it yet.",
+    # 12-14 12:48: "Grow I... what?" got "could you say that again?", but the caller hadn't understood the agent
+    "check": "The transcript of the caller's words may be wrong, for example because of background noise. If they "
+             "seem not to have heard or understood you, for example they said \"what?\", say your question again in "
+             "fewer, simpler words. Otherwise, if you can guess what they meant, check it with one short yes or no "
+             "question, or ask them to say it again. Don't act on it yet.",
     "noisy": "The line may be noisy. Briefly say you're having trouble hearing and ask them to say it again in a few "
              "words. If you need a number or a date, ask them to type it on their phone keypad followed by the pound key.",
     "offer_person": "You still can't make out what the caller is saying. Offer to transfer them to a person.",
@@ -60,3 +62,16 @@ MISHEARD_DIRECTIVES = {
 NEEDS_CONFIRMATION = ("Not done: the caller has not confirmed yet. Read back the day, time and provider, ask the "
                       "caller to confirm, and call this tool again only after they say yes.")
 SENT_AFTER_SPEAKING = "Queued: it will be sent as soon as you finish speaking. Do not call it again."
+CHECK_BEFORE_ENDING = ("Not done: the caller's reply was short and came straight after your question, so speech "
+                       "recognition may have swapped a word that sounds alike (\"bye\" for \"buy\", \"to\" for "
+                       "\"two\"). If it could be an answer to your question, check that answer first, in a few words "
+                       "(\"Buy a car, is that right?\"). Call this tool again only if they clearly meant to end the "
+                       "call, for example they turned down your offer or asked you to stop.")
+# T14, before the model replies: a short reply to a question that the decision model doesn't say answers it.
+# 12-15 11:48: "buy" → "Bye." again, and the model offered a call back (no tool call, so the gate above never saw it).
+SOUND_ALIKE_CHECK = ("The caller's reply is short and came straight after your question. If it answers your "
+                     "question, carry on as usual. If it doesn't fit, such as a goodbye or a refusal, speech "
+                     "recognition may have swapped a word that sounds alike (\"bye\" for \"buy\", \"to\" for "
+                     "\"two\"): check the answer it sounds like first, in a few words (\"Buy a car, is that "
+                     "right?\"). End the call, offer a call back or pass them on only if their reply clearly "
+                     "answers your question that way.")

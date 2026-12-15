@@ -104,6 +104,7 @@ The model's text usually goes to Twilio about 1 s after the prompt, and the turn
 
 ### Consequences
 - **Confirm before changing anything (T14):** booking, rescheduling and cancelling are refused until the caller has clearly said yes. A "yes" that may be a transcription error doesn't count.
+- **Don't hang up on a misheard word (T14):** a short reply straight after a question can be a word that sounds alike ("Are you looking to buy a car?" → "Bye."). The first attempt to end the call on such a reply is refused, with a note that it may be a mishearing. The main model then takes it as an answer, checks, or ends the call if the caller clearly meant it.
 - **Side effects after speaking (T15):** the SMS confirmation is sent after the agent finishes talking, so it doesn't compete with the audio.
 - **Hand-off (T5, T16):** on a request for a person, the end of the repair ladder, or too many tool rounds, the controller speaks the hand-off line and ends the session with hand-off data, once the line has played.
 
@@ -135,6 +136,7 @@ A small, fast classifier that answers typed questions in ~150 ms is appealing. Y
 - **The first words of interrupting speech are often missing.** When the caller talks over the agent, the transcript often starts mid-sentence ("…supposed to, like, give me a call"). In one call, "why didn't you call me" became "But then once you're supposed to…", and the agent missed that it was a question.
 - **Pauses split turns.** A caller pausing to think can produce three prompts for one thought (section 4).
 - **There's no confidence score.** The only check on a wrong transcript is whether it makes sense in context.
+- **Words that sound alike are swapped.** On their own, "buy" and "bye" sound the same, and "Bye." looks like a sensible reply to the decision model too. Only the question just asked shows what was meant.
 
 These are reasons to keep history to what was heard, to tell the model about cut-offs, and to check rather than act when something doesn't fit.
 

@@ -19,6 +19,8 @@ class AgentProfile:
     tools: ToolRegistry
     build_prompt: Callable[[SessionState], str]  # rebuilt every LLM round
     lookup_caller: bool  # look the caller up while the greeting plays (load_caller_context)
+    acknowledgements: bool = True  # T5 "Sorry for the delay." when a turn needs a lookup; off with nothing to look up
+    hints: str = ""  # ConversationRelay `hints`: words speech recognition should favour (STT_HINTS turns them off)
 
 
 PROFILES = {
@@ -35,6 +37,9 @@ PROFILES = {
             config.car_finance_direction, config.car_finance_handoff_available, config.car_finance_licence_type,
             config.rules_first),
         lookup_caller=False,
+        # 12-14 12:47: "Sorry for the delay." straight after "When did I do that?", on Jev's scheduling labels
+        acknowledgements=False,
+        hints="buy a car, refinance, driving licence",  # 12-14 12:48: "buy" came through as "Bye."
     ),
 }
 

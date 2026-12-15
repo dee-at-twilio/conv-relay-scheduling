@@ -20,6 +20,14 @@ Last updated 2026-12-08. How the agent works and why, how to run and debug it, w
     - `RULES_FIRST`;
     - the `complete` question reworded (§6);
     - the car finance greeting shortened and Step 1 split.
+  - fixes from the 12-14 12:46 car finance call, not yet tried on a call:
+    - guardrails against a misheard word ending the call ("buy" → "Bye."):
+      - the T14 sound-alike directive before the reply (2026-12-15) and the end-call check;
+      - the sound-alike line (§7);
+      - STT `hints` (§9);
+    - no T5 acknowledgements for `car_finance`;
+    - no T6 opener before a tool that plays its own line;
+    - the misheard `check` directive re-asks after a "what?" (T4).
   - this docs refactor, which replaces `debugging-handoff.md`, `turn-controller.md`, `voice-agent-framework.md`, `project.md` and the skill plan.
 - **Not yet seen on a call:**
   - the T0 filler;
@@ -143,9 +151,9 @@ One turn runs at a time, each with its own interrupt flag.
 | T1 | Final prompt arrives | The main model starts at once. One decision-model request (4 questions, `DECISION_DEADLINE_MS`) runs alongside it from `TurnHooks.first_output`. The model's first output (text or tool call) is held until the answer is in. A late or failed answer means defaults (no hold, no acknowledgement, no repair, booking allowed). Outcome: `decision.outcome` = answered / late / error / cutoff / off. | See design decisions. |
 | T2 | Caller confidently not finished (`complete` = no) | The first output is held `HOLD_MS` (400) while the model keeps working. A prompt in that time cancels and merges (T8). A merged fragment isn't held again. | Was 800 ms until 12-04: a wrong hold on a trailing comma took a wait to 3.1 s (12-04 17:39). With Flux every hold so far was wrong or too short (open issue 1). |
 | T3 | "Okay"/"mm-hm" while a turn is still working | Dropped. Not dropped after a cut-off (it goes to the main model with the cut-off note, T10) or during a T2 hold (it continues the fragment). | After a cut-off, "okay" means "go on". |
-| T4 | `clarity` vague in a row / misheard | Vague: 2 read back → 3 two choices → 4 keypad → 5 hand off. Misheard, from the first one: 1 check the best guess → 2 noisy line, ask again (keypad for numbers) → 3 offer a person. Only a confident `clear` resets a streak. The directive is added by restarting the turn's first LLM round; the turn always reaches the main model. | ConversationRelay gives no transcription confidence, so meaning-in-context is the only check. Check, never drop. |
-| T5 | `turn_need` lookup / availability / change_booking | An acknowledgement ("Sorry for the delay." / "Thanks for waiting.") is spoken as soon as the decision is in, and added to history. `human` → the hand-off line, and the model's reply is dropped. | 12-02 17:20: the lookup opener fired when the data was already in history, so it no longer promises a lookup; T6 announces it on an actual tool call. Whether to skip T5 after a filler waits on the first T0 call. |
-| T6 | Model starts a tool call before saying anything (an acknowledgement doesn't count) | An opener of T5's kind ("Let me check the schedule.") or a general one. | Code, not the model, announces lookups (§7). |
+| T4 | `clarity` vague in a row / misheard | Vague: 2 read back → 3 two choices → 4 keypad → 5 hand off. Misheard, from the first one: 1 check the best guess, or say the question again more simply if the caller didn't understand → 2 noisy line, ask again (keypad for numbers) → 3 offer a person. Only a confident `clear` resets a streak. The directive is added by restarting the turn's first LLM round; the turn always reaches the main model. | ConversationRelay gives no transcription confidence, so meaning-in-context is the only check. Check, never drop. 12-14 12:48: "Grow I... what?" was `misheard` (0.94), and the agent asked the caller to say it again, when the caller hadn't understood the agent. |
+| T5 | `turn_need` lookup / availability / change_booking | An acknowledgement ("Sorry for the delay." / "Thanks for waiting.") is spoken as soon as the decision is in, and added to history. Off for profiles with nothing to look up (`acknowledgements=False`: `car_finance`). `human` → the hand-off line, and the model's reply is dropped. | 12-02 17:20: the lookup opener fired when the data was already in history, so it no longer promises a lookup; T6 announces it on an actual tool call. 12-14 12:47: "Sorry for the delay." with no delay, after "When did I do that?" (Jev `lookup` 0.87 on scheduling labels). Whether to skip T5 after a filler waits on the first T0 call. |
+| T6 | Model starts a tool call before saying anything (an acknowledgement doesn't count) | An opener of T5's kind ("Let me check the schedule.") or a general one. None before a tool that plays its own line (`OWN_LINE_TOOLS`: end call, hand-off, transfer). | Code, not the model, announces lookups (§7). 12-14 12:48: "One moment while I check." before ending the call. |
 | T7 | 2.5 s of dead air mid-turn | One "still checking" line. Counted only while agent audio is off and no sent text waits to play. | Before 12-04 it counted from the last text sent, so it fired while audio was still playing, right before the answer. |
 | T8 | New prompt; the running turn hasn't spoken or used a tool | Cancel it, merge the texts, restart (the decision model is asked again). | Flux can split one thought into several prompts. |
 | T9 | New prompt; the running turn has committed | Queued, merged, run after the current turn. The decision answer is reused unless queued prompts merged. | |
@@ -153,7 +161,7 @@ One turn runs at a time, each with its own interrupt flag.
 | T11 | No prompt within 3 s of an interrupt | Replay: "Sorry, as I was saying. <cut-off sentence from its start>". | Open issue 2 (code replay vs a model turn). |
 | T12 | Agent audio finishes | Deferred work (SMS, hand-off, hang-up), then the silence timer. | |
 | T13 | 7 s of caller silence | Re-ask the last question as it was (or "Are you still there?"), then nudge, then goodbye and end the call. | 12-14 12:06: at 5 s, "Sorry, I didn't catch that. Is now a good time for you?" started as a wary caller was about to answer ("You're talking over me"), and nothing had been said to not catch. |
-| T14 | Book, reschedule or cancel called | Refused when the decision model says the caller didn't confirm, or the transcript looks misheard. Unknown → allowed. | Blocking on unknown would loop with no decision model; the prompt's confirmation rule still applies. |
+| T14 | Book, reschedule or cancel called; or an end-call tool (`END_CALL_TOOLS`) | Booking: refused when the decision model says the caller didn't confirm, or the transcript looks misheard. Unknown → allowed. Sound-alike check, for a reply of 3 words or fewer when the agent's last message before the turn ended in a question (`may_be_misheard_answer`): (1) if `response` isn't confidently answered / confirmed / backchannel (unknown counts), the turn gets `SOUND_ALIKE_CHECK` before the model replies (a T4-style restart, about 200 ms): if the reply doesn't fit, check the answer it sounds like ("Buy a car, is that right?"), and only end, offer a call back or pass on if it clearly answers that way. Repair directives take priority. (2) Otherwise an end-call tool is refused once per turn with `CHECK_BEFORE_ENDING`, and the model checks or calls again in the same turn (one extra round). One warning per turn: after the directive, the gate doesn't refuse. | Blocking on unknown would loop with no decision model; the prompt's confirmation rule still applies. 12-14 12:48: "buy a car, or refinance?" → "Bye." → `end_call_without_callback`; Jev said `clear` 0.92. A plain refusal until the caller confirms would also stop a real "No." to "Would you like a call back?", so the model takes a second look instead. 12-15 11:48: "Bye." again, and the model offered a call back as text, so the tool-only gate never fired → the directive before the reply. |
 | T15 | `send_sms` called | Sent after the agent finishes speaking, or at hang-up. | |
 | T16 | Max LLM rounds, or a hand-off | `end_session` with handoff data, after the hand-off line has played. `/action` enqueues to Flex if `TWILIO_FLEX_WORKFLOW_SID` is set, otherwise hangs up. | |
 
@@ -236,6 +244,7 @@ On the 12-07 calls nothing was confident enough to change behaviour.
      - an optional `call_reason`, for agents that place calls, answers "why are you calling?".
 
      On that call the agent introduced itself again twice in answer to "Why are you calling me?", said the company name three times in 30 s, and took "Okay. But… you're talking over me." as consent.
+   - **sound-alike words** (12-14 12:46): speech recognition swaps words that sound alike ("bye"/"buy", "to"/"two"). A reply that doesn't fit but sounds like an answer with one word swapped gets a check of that answer first ("Buy a car, is that right?"), and a short reply that could be a mishearing never ends the call, offers a call back or passes it on. Car finance Step 2 says to check whether "bye" means buying. Backed by the T14 sound-alike check. 12-15 11:48: the earlier wording ("take it as that answer… check with one short question") was in the prompt, and gpt-4o still offered a call back on "Bye.".
 3. **WHAT YOU ALREADY KNOW ABOUT THE CALLER,** from the call-start lookup. When it's present, "always call `lookup_patient` first" is left out.
 
 Known problems:
@@ -296,6 +305,7 @@ Known problems:
 | `EOT_THRESHOLD` / `SPEECH_TIMEOUT` | unset (Twilio: 0.8 / 3000 with Flux) | Higher threshold = fewer split turns, slower reply |
 | `IGNORE_BACKCHANNEL` | `false` | Keep false: "okay" must be able to stop the agent |
 | `ECHO_PROMPT_FILTERING` | `true` | The agent's voice picked up by the caller's mic isn't transcribed |
+| `STT_HINTS` | `true` | Sends the profile's `hints` (words for speech recognition to favour; `car_finance`: "buy a car, refinance, driving licence"). Not yet tried with Flux: if a call fails at connect, set `false`. Set for the whole call in TwiML, not per question |
 | `interruptSensitivity` | always `high` | Hard-coded, no setting: the caller must always be able to stop the agent |
 | `DECISION_PROVIDER` | `none` | `clef` (+ `DECISION_URL`, `DECISION_API_KEY`, `DECISION_MODEL`=`clef-flash`) or `jev` (+ `JEV_API_KEY`; `JEV_URL` `https://api.typesafe.ai/v1/systemone`, `JEV_MODEL` `jev-latest`) |
 | `DECISION_DEADLINE_MS` | 120 | Off the critical path since 12-07, so it could be ~800 at no cost (open issue 8) |
@@ -389,6 +399,8 @@ Standard library only; the user runs them.
 | 12-07 09:40 | `e55583ec04a5a1cb08c8a58e549a49dd` | + listen/honesty | Complaint answered honestly but in 10 s; missed appointment read as current; first answer took 3 rounds → HOW YOU TALK, missed rule, caller context |
 | 12-07 10:45 | `2c61e6bdc4f774c8e144b29f0cb082dd` | + how-you-talk, caller context, Jev in parallel, label descriptions | First answer in one round, heard at 1.85 s; reminder answer honest but no acknowledgement of the complaint; Flux split one thought into three prompts, unheard replies dropped cleanly; Jev late on turn 1 (~110 ms event-loop block) → main-model warm-up. Caller wait 1.14–1.85 s. |
 | 12-14 12:06 | `f84a1a83ca69d4d0148c581c4a0db3ae` | `car_finance`, Jev, 12 s placeholder greeting | Caller acted wary ("Why are you calling me?"). The agent answered twice by introducing itself again, said the company name three times, and spoke for 5.6–6.8 s per reply. The 5 s silence prompt started as the caller was about to speak and was cut off at "Sorry,", but history recorded all of it, so "Okay. But… you're talking over me." was taken as consent and the disclosure started. The caller hung up. Jev `complete` no at 0.85 on a finished complaint (hold 400 ms) → template fixes (§1, §7, T10, T13, §6) |
+| 12-14 12:46 | `f0ed4c6f756d64c367740c2679ceae0b` | `car_finance`, Jev, shorter greeting | "When did I do that?" got "Sorry for the delay." and no answer, and "Is now a good time?" was asked three times. The disclosure and the question took 13.4 s, and the caller cut in. "…what?" was treated as `misheard`, so the agent asked the caller to repeat themselves. The answer "buy" came through as "Bye.": Jev said `clear` 0.92, T6 said "One moment while I check.", and the model called `end_call_without_callback(not_interested)` (a mock, so the call went on). → T14 end-call check, sound-alike line, hints, T5 off for car finance, no T6 opener before an own-line tool, misheard `check` wording |
+| 12-15 11:48 | `b01d9d5d62b0af4b5c8c33d560c56cf4` | `car_finance`, Jev, the 12-14 fixes | The caller cut into the greeting at 7.4 s again. "Go on" came through as "I'm gone". The answer "buy" came through as "Bye." again: the sound-alike lines were in the prompt, and the model offered a call back as text (Jev `declined` 0.9). No tool call, so the T14 gate never fired. The caller hung up. → T14 sound-alike directive before the reply; the check asks about the answer first |
 
 Typical latency:
 - main-model first token 0.8–1.5 s (a tool round adds ~1 s);
@@ -430,7 +442,12 @@ Typical latency:
 13. **Duplicate appointment row** in `scheduling.db`.
 14. **Identity before details:** with caller context, the agent can mention appointments or the name before the caller says who they are.
 15. **The §14 proposal:** decisions in §14.8.
-16. **Car finance, before a real test:** real tools that end or transfer the call; the customer's real welcome; a car finance `turn_need` question (Jev's labels are for scheduling); no T6 opener before a tool that ends or transfers; a UK voice.
+16. **Car finance, before a real test:** real tools that end or transfer the call; the customer's real welcome; a car finance `turn_need` question (Jev's labels are for scheduling; T5 is off for it meanwhile); a UK voice.
+    - Still open from the 12-14 12:46 call: "When did I do that?" had no answer (the application date isn't in the prompt), and "Is now a good time?" was asked three times. The 13.4 s disclosure and question got cut off.
+19. **Sound-alike guardrails, next steps:**
+    - Does `hints` work with Flux? Test: one call saying an isolated "buy".
+    - Jev `misheard` description to cover sound-alikes ("a likely answer to the agent's question, transcribed as a word that sounds similar"). Don't ship it before the eval passes.
+    - The eval: 30–50 cases of (agent's last heard message, caller transcript, correct action), from this call, 12-14 12:06 and the scheduling traces. Positives are sound-alike swaps after open questions; negatives are real goodbyes, "stop calling", and "No." to a call back. Metrics: false ends (must be 0) and unneeded checks. Run the prompt by re-sending `llm` span inputs (OpenAI) and Jev with `scripts/replay_decisions.py` (TypeSafe). Both need approval.
 17. **"Same doctor?" (12-09):** the model said the caller didn't have to see the same doctor. No tool or prompt line says this. The clinic's rule is needed (asked, not answered).
 18. **Queued prompts aren't marked as queued** to the model. A flag on the queued entry plus a line in the cut-off note was proposed, not approved.
 

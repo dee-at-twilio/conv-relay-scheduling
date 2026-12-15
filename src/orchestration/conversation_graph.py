@@ -40,8 +40,8 @@ class TurnHooks:
         (the hook has said what's needed)."""
         return None
 
-    def tool_round_opener(self) -> str | None:
-        """Called when the model starts a tool call before saying anything this turn."""
+    def tool_round_opener(self, name: str = "") -> str | None:
+        """Called when the model starts a tool call (`name`) before saying anything this turn."""
         return None
 
     def round_starting(self) -> None:
@@ -254,7 +254,7 @@ async def _run_turn(
                     # The model is going quiet to call a tool; say so, unless it has already said something.
                     # The controller's acknowledgement (T5) doesn't count: it didn't promise a lookup.
                     if not spoke:
-                        opener = hooks.tool_round_opener()
+                        opener = hooks.tool_round_opener(event.name)
                         if opener:
                             spoke = True
                             await _say(sender, turn, opener + " ", last=hooks.opener_last)

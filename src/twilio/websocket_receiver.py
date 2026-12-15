@@ -53,6 +53,7 @@ def _controller_settings() -> ControllerSettings:
         still_checking_s=config.still_checking_ms / 1000,
         keypad_gap_s=config.keypad_gap_ms / 1000,
         filler=config.filler,
+        acknowledgements=profile.acknowledgements,
     )
 
 

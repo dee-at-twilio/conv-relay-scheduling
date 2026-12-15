@@ -68,6 +68,10 @@ HOT_PATH = [COMPLETE, TURN_NEED, RESPONSE, CLARITY]
 OPENER_KINDS = {"lookup", "availability", "change_booking"}
 CONFIRM_TOOLS = {"schedule_appointment", "reschedule_appointment", "cancel_appointment"}
 AFTER_SPEAKING_TOOLS = {"send_sms"}
+END_CALL_TOOLS = {"end_call_without_callback"}  # T14: refused once when the reply may be a mishearing
+OWN_LINE_TOOLS = {"end_call_without_callback", "handoff", "TransferToAgent"}  # play their own line: no T6 opener
+SHORT_REPLY_WORDS = 3
+FITS_QUESTION = {"answered", "confirmed", "backchannel"}  # `response` labels that need no sound-alike check
 
 
 def build_state(agent_last: str, caller: str) -> dict[str, Any]:
@@ -176,6 +180,12 @@ def unheard_part(full: str, heard: str) -> str:
             return " ".join(tokens[i:])
         remaining -= len(_WORD.findall(token))
     return ""
+
+
+def may_be_misheard_answer(agent_last: str, caller: str) -> bool:
+    """A short reply straight after an open question: speech recognition may have swapped a word that sounds alike
+    (12-14 12:47: "buy a car, or refinance?" → "Bye.", and the model ended the call)."""
+    return agent_last.rstrip().endswith("?") and len(_WORD.findall(caller)) <= SHORT_REPLY_WORDS
 
 
 def replay_text(full: str, heard: str) -> str:

@@ -105,6 +105,12 @@ class TextTest(unittest.TestCase):
         self.assertEqual(policy.unheard_part(full, ""), full)
         self.assertEqual(policy.unheard_part("Booked.", "Booked."), "")
 
+    def test_may_be_misheard_answer(self):
+        question = "Are you looking to buy a car, or refinance the one you have?"
+        self.assertTrue(policy.may_be_misheard_answer(question, "Bye."))  # 12-14 12:48
+        self.assertFalse(policy.may_be_misheard_answer(question, "No, I'm not interested at all, bye."))
+        self.assertFalse(policy.may_be_misheard_answer("That's everything, thanks.", "Bye."))  # nothing asked
+
     def test_replay_restarts_cut_sentence(self):
         full = "I found two times. Tuesday at 3pm or Wednesday at 10am. Which works?"
         self.assertEqual(policy.replay_text(full, "I found two times. Tuesday at"),

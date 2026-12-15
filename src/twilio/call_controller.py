@@ -35,6 +35,8 @@ def _relay_attrs() -> dict:
     for name, value in (("eot_threshold", config.eot_threshold), ("speech_timeout", config.speech_timeout)):
         if value:  # unset: Twilio's default
             attrs[name] = value
+    if config.stt_hints and profile.hints:
+        attrs["hints"] = profile.hints
     return attrs
 
 

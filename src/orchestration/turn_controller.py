@@ -15,8 +15,10 @@ caller's words, and the main LLM (conversation_graph) only understands and words
   T4  vague answer → repair ladder: read back → two choices → keypad → hand off; misheard transcript → check the
       best guess, then ask to repeat (noisy line), then offer a person. The turn always still reaches the main model:
       its first round restarts with the directive
-  T5  turn needs a lookup or booking change → acknowledgement as soon as the decision is in; "human" → hand off
-  T6  model starts a tool call before saying anything itself → opener of T5's kind (TurnHooks.tool_round_opener)
+  T5  turn needs a lookup or booking change → acknowledgement as soon as the decision is in (if the profile has
+      them); "human" → hand off
+  T6  model starts a tool call before saying anything itself → opener of T5's kind (TurnHooks.tool_round_opener);
+      none before a tool that plays its own line (end call, hand-off)
   T7  dead air mid-turn (agent audio off, nothing waiting to play) for a while → one "still checking" line
   T8  new prompt while the running turn hasn't spoken or used a tool → cancel it, merge, restart
   T9  new prompt while the running turn has committed → queue it, run it after
@@ -24,7 +26,9 @@ caller's words, and the main LLM (conversation_graph) only understands and words
   T11 no prompt within the recovery window after an interrupt → replay the cut-off sentence
   T12 agent audio finished → run after-speaking work (SMS, hand-off, hang-up), start the silence timer
   T13 silence → re-ask, nudge, then say goodbye and end the call
-  T14 booking tools are refused until the caller has confirmed (a misheard "yes" doesn't count)
+  T14 booking tools are refused until the caller has confirmed (a misheard "yes" doesn't count). A short reply to an
+      open question may be a sound-alike ("bye" for "buy"): unless the decision model says it answers the question, the
+      turn gets a directive to check the answer it sounds like; otherwise an end-call tool is refused once per turn
   T15 send_sms runs after the agent finishes speaking
   T16 max rounds / hand-off → end the session with handoff data (call_controller enqueues to Flex)
 
@@ -63,6 +67,7 @@ class ControllerSettings:
     still_checking_s: float = 2.5     # T7
     keypad_gap_s: float = 2.5         # digits are submitted on "#" or after this pause
     filler: bool = False              # T0: a filler (phrases.FILLERS) the moment a caller prompt starts a turn
+    acknowledgements: bool = True     # T5: off for agents with nothing to look up (profile.acknowledgements)
 
 
 @dataclass
@@ -82,6 +87,7 @@ class _Turn:
     opener_kind: str | None = None  # what the decision model said the turn needs (T5); picks the tool opener (T6)
     opener_used: bool = False
     still_checked: bool = False
+    end_checked: bool = False  # T14: an end-call tool has been refused once this turn
     heard: str | None = None  # set by an interrupt (T10)
     heard_applied: bool = False
 
@@ -118,7 +124,9 @@ class _Hooks:
     async def first_output(self) -> str | None:  # T1
         return await self._c._first_output(self._turn)
 
-    def tool_round_opener(self) -> str | None:  # T6
+    def tool_round_opener(self, name: str = "") -> str | None:  # T6
+        if name in policy.OWN_LINE_TOOLS:  # 12-14 12:48: "One moment while I check." before ending the call
+            return None
         return self._c._opener(self._turn, self._turn.opener_kind or "tool")
 
     def round_starting(self) -> None:
@@ -373,6 +381,11 @@ class TurnController:
         decision = turn.decision or await self._decide(turn.text, voice)
         turn.decision, turn.opener_kind = decision, decision.opener_kind
         directive, step = self._apply_decision(voice, decision)
+        if (not directive and decision.response not in policy.FITS_QUESTION
+                and policy.may_be_misheard_answer(self._agent_last(before=turn.history_start), turn.text)):
+            directive = phrases.SOUND_ALIKE_CHECK  # T14: before the model replies, not only at an end-call tool
+            turn.end_checked = True  # one warning per turn: the end-call gate doesn't refuse again
+            voice.span.set_attribute("controller.sound_alike_check", True)
 
         if decision.wants_human or step == "handoff":  # T5 / end of the repair ladder → T16
             reason = "caller_asked" if decision.wants_human else "not_understood"
@@ -387,7 +400,7 @@ class TurnController:
             await asyncio.sleep(self._s.hold_s)
             turn.holding = False
 
-        if decision.opener_kind:  # T5; the lookup itself is announced only if the model calls a tool (T6)
+        if decision.opener_kind and self._s.acknowledgements:  # T5; a lookup is announced only on a tool call (T6)
             phrase = self._acknowledgement()
             if phrase:
                 self._note(voice, "opener")
@@ -486,6 +499,13 @@ class TurnController:
         if name in policy.CONFIRM_TOOLS and self._caller_confirmed is False:  # T14
             turn.voice.span.add_event("tool refused: caller has not confirmed", {"tool": name})
             return ToolResult(tool_name=name, success=False, error=phrases.NEEDS_CONFIRMATION)
+        # T14: a short reply to an open question may be a sound-alike ("Bye." for "buy"). Refused once per turn; the
+        # model takes it as an answer, checks, or calls again in the same turn if they clearly meant to end the call
+        if (name in policy.END_CALL_TOOLS and not turn.end_checked
+                and policy.may_be_misheard_answer(self._agent_last(before=turn.history_start), turn.text)):
+            turn.end_checked = True
+            turn.voice.span.add_event("tool refused: reply may be misheard", {"tool": name})
+            return ToolResult(tool_name=name, success=False, error=phrases.CHECK_BEFORE_ENDING)
         if name in policy.AFTER_SPEAKING_TOOLS:  # T15
             self._after_speaking.append(lambda: self._run_tool(name, args, self._state))
             return ToolResult(tool_name=name, success=True, data={"status": phrases.SENT_AFTER_SPEAKING})
@@ -641,8 +661,9 @@ class TurnController:
         self._ended = True
         await self._sender.end_session(handoff_data)
 
-    def _agent_last(self) -> str:
-        for m in reversed(self._state.messages):
+    def _agent_last(self, before: int | None = None) -> str:
+        """The agent's last spoken message (before history index `before`, if given), else the greeting."""
+        for m in reversed(self._state.messages[:before]):
             if m.role == "assistant" and not m.content.startswith(_TOOL_CALLS_PREFIX):
                 return m.content
         return self._timeline.greeting_text or ""
