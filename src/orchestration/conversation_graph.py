@@ -32,6 +32,7 @@ class TurnHooks:
 
     directive: str | None = None  # extra system instruction for this turn only
     cut_off_note: str | None = None  # what the caller cut off; placed before their words, in the order things happened
+    filler_note: str | None = None   # what was already said to the caller's words (T0); placed after them
     opener_last: bool = False     # send openers as a complete utterance (True) or let the reply flow on (False)
 
     async def first_output(self) -> str | None:
@@ -59,12 +60,14 @@ class TurnHooks:
 
 
 def _build_messages(state: SessionState, note: str | None = None,
-                    before: ConversationMessage | None = None) -> list[dict]:
+                    before: ConversationMessage | None = None, after: tuple[str | None, ...] = ()) -> list[dict]:
     """
     OpenAI requires every assistant tool_call to be answered by a tool message directly after it.
     Overlapping turns can interleave other messages into the shared history, or read it while a tool
     is still running, so tool results are re-attached to their call and unanswered calls are left out.
-    `note` is added as a system message directly before the `before` message.
+    `note` is added as a system message directly before the `before` message, and each of `after` directly after it:
+    in later rounds of the turn they stay with the caller's words instead of following a tool result (12-15 14:51:
+    the sound-alike directive after TransferToAgent's result made the model ask the licence question again).
     """
     results = {m.tool_call_id: m.content or "" for m in state.messages if m.role == "tool" and m.tool_call_id}
     messages = [{"role": "system", "content": profile.build_prompt(state)}]
@@ -73,14 +76,14 @@ def _build_messages(state: SessionState, note: str | None = None,
             messages.append({"role": "system", "content": note})
         if m.role == "assistant" and m.content and m.content.startswith('{"tool_calls":'):
             answered = [tc for tc in json.loads(m.content)["tool_calls"] if tc["id"] in results]
-            if not answered:
-                continue
-            messages.append({"role": "assistant", "content": None, "tool_calls": answered})
-            messages.extend({"role": "tool", "tool_call_id": tc["id"], "content": results[tc["id"]]} for tc in answered)
-        elif m.role == "tool":
-            continue  # emitted right after its tool_calls message above
-        else:
+            if answered:
+                messages.append({"role": "assistant", "content": None, "tool_calls": answered})
+                messages.extend({"role": "tool", "tool_call_id": tc["id"], "content": results[tc["id"]]}
+                                for tc in answered)
+        elif m.role != "tool":  # a tool message is emitted right after its tool_calls message above
             messages.append({"role": m.role, "content": m.content or ""})
+        if m is before:
+            messages.extend({"role": "system", "content": a} for a in after if a)
     return messages
 
 
@@ -214,9 +217,8 @@ async def _run_turn(
     round_num = 0
     while round_num < _MAX_TOOL_ROUNDS:
         hooks.round_starting()  # an interrupt of earlier audio (the opener) mustn't stop this round's answer
-        messages = _build_messages(state, hooks.cut_off_note, before=caller_words)
-        if hooks.directive:
-            messages.append({"role": "system", "content": hooks.directive})
+        messages = _build_messages(state, hooks.cut_off_note, before=caller_words,
+                                   after=(hooks.filler_note, hooks.directive))
         turn.llm_round(round_num, len(state.messages))
         reply_tokens: list[str] = []
         tool_calls: list[ToolCallEvent] = []

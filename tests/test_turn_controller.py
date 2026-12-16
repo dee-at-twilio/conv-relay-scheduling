@@ -430,9 +430,17 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.graph.calls[0].hooks.directive, phrases.SOUND_ALIKE_CHECK)
         self.assertEqual(self.graph.gate_results, [None])  # one warning per turn: already given
 
+    async def test_T14_answered_but_not_clearly_clear_still_gets_the_sound_alike_check(self):
+        # 12-15 13:58: "full UK licence, is that right?" → "Four." (`answered` 0.88, `misheard` 0.56)
+        c = self.make(FakeDecider({"Four.": {"response": ("answered", 0.88), "clarity": ("misheard", 0.56)}}))
+        c.greeting_played("I can see you've got a full UK licence, is that right?")
+        c.on_prompt("Four.")
+        await settle()
+        self.assertEqual(self.graph.calls[0].hooks.directive, phrases.SOUND_ALIKE_CHECK)
+
     async def test_T14_end_call_refused_once_when_the_reply_seemed_to_answer(self):
         # 12-14 12:48: "Bye." → end_call_without_callback
-        c = self.make(FakeDecider({"Bye.": {"response": ("answered", 0.9)}}))
+        c = self.make(FakeDecider({"Bye.": {"response": ("answered", 0.9), "clarity": ("clear", 0.9)}}))
         c.greeting_played("Are you looking to buy a car, or refinance the one you have?")
 
         async def ends_twice(graph, state, sender, voice, hooks):
@@ -599,6 +607,19 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(voice.filler, F[0])  # traced
         self.assertEqual(voice.sent, ["Sure."])  # but not the turn's text
         self.assertEqual([m.content for m in self.state.messages if m.role == "assistant"], ["Sure."])
+
+    async def test_T0_filler_is_named_to_the_model(self):
+        # 12-15 13:57: "Right. Great." with only a general rule in the system prompt
+        c = self.make(filler=True)
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertEqual(self.graph.calls[0].hooks.filler_note, phrases.FILLER_NOTE.format(filler=F[0]))
+
+    async def test_T0_no_filler_no_note(self):
+        c = self.make()
+        c.on_prompt("when is my appointment")
+        await settle()
+        self.assertIsNone(self.graph.calls[0].hooks.filler_note)
 
     async def test_T0_filler_leaves_T5_alone(self):
         c = self.make(FakeDecider({"when is my appointment": {"turn_need": ("lookup", 0.95)}}), filler=True)

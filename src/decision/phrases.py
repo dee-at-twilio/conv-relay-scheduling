@@ -2,7 +2,12 @@
 
 # Said the moment a caller prompt starts a turn, before either model has answered (T0). Pure pause fillers, separate
 # from the decision model's phrases below. Rotated in order, so never the same twice in a row; not limited per call.
-FILLERS = ("Okay.", "Right.", "I see.", "Got it.", "Thanks.", "All right.", "Sure.", "Mm-hmm.")
+FILLERS = ("Umm", "Okay.", "Right.", "I see.", "Got it.", "Thanks.", "All right.", "Sure.", "Mm-hmm.")
+# Sent to the main model after the caller's words when a T0 filler was spoken: fillers aren't in history, and a
+# general rule in the system prompt didn't stop a second one (12-15 13:57: "Right. Great.", copying the script's
+# example).
+FILLER_NOTE = ("You have already said \"{filler}\" in reply to this, so carry straight on from it. Don't start with "
+               "another acknowledgement such as \"Great\", \"I see\" or \"Thanks for that\".")
 
 # Openers never state facts: no dates, times, names or outcomes. Each is used at most once per call.
 # Spoken as soon as the decision model says the turn needs a lookup or booking change (T5), before the main model
@@ -29,7 +34,11 @@ REPLAY_PREFIX = "Sorry, as I was saying."
 # For the main model on the caller's next turn after cutting the agent off. The last sentence stops the model treating
 # the unheard part as a to-do and ignoring what the caller said (2026-12-04 17:39 call). "Was interrupted", not "the
 # caller cut off": background sound interrupts too, and the model should judge whether it meant anything (12-08 15:40).
-_CUT_OFF_RESPOND = " Respond to what the caller says now. Repeat what they missed only if it still matters."
+# The rest overrides prompts that assume a line played in full (12-15 14:50: the greeting was cut before "in principle.
+# Have you got a minute?", the prompt said the welcome told them, and the model skipped both, consent included).
+_CUT_OFF_RESPOND = (" Respond to what the caller says now. What they didn't hear hasn't been said, even if your "
+                    "instructions say it has. If they still need it, say it in a few words. If it asked them "
+                    "something, their reply doesn't answer it: ask it again.")
 CUT_OFF_NOTE = ('Your previous reply was interrupted. The caller heard: "{heard}". They did not hear: "{unheard}".'
                 + _CUT_OFF_RESPOND)
 CUT_OFF_NOTE_NOTHING_HEARD = ('Your previous reply was interrupted before the caller heard any of it: "{unheard}".'
@@ -69,9 +78,12 @@ CHECK_BEFORE_ENDING = ("Not done: the caller's reply was short and came straight
                        "call, for example they turned down your offer or asked you to stop.")
 # T14, before the model replies: a short reply to a question that the decision model doesn't say answers it.
 # 12-15 11:48: "buy" → "Bye." again, and the model offered a call back (no tool call, so the gate above never saw it).
+# 12-15 13:58: "full" → "Four." after "full UK licence, is that right?", and the model asked a third time: a check
+# is only worth it when the reply could be a real goodbye or refusal.
 SOUND_ALIKE_CHECK = ("The caller's reply is short and came straight after your question. If it answers your "
-                     "question, carry on as usual. If it doesn't fit, such as a goodbye or a refusal, speech "
-                     "recognition may have swapped a word that sounds alike (\"bye\" for \"buy\", \"to\" for "
-                     "\"two\"): check the answer it sounds like first, in a few words (\"Buy a car, is that "
-                     "right?\"). End the call, offer a call back or pass them on only if their reply clearly "
-                     "answers your question that way.")
+                     "question, carry on as usual. If it doesn't fit, speech recognition may have swapped a word "
+                     "that sounds alike (\"bye\" for \"buy\", \"four\" for \"full\", \"to\" for \"two\"). If it "
+                     "could be a goodbye or a refusal, check the answer it sounds like first, in a few words "
+                     "(\"Buy a car, is that right?\"), and end the call, offer a call back or pass them on only if "
+                     "their reply clearly answers your question that way. Otherwise, if it sounds like a word from "
+                     "your question, take it as that answer and carry on without asking again.")

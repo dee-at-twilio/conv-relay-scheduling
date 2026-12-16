@@ -31,6 +31,7 @@ def _relay_attrs() -> dict:
         "turn_detection": config.turn_detection,
         "ignore_backchannel": config.ignore_backchannel,
         "echo_prompt_filtering": config.echo_prompt_filtering,
+        "backgroundNoiseReduction": True,  # Twilio's default, but explicitly set so a reconnect doesn't change it
     }
     for name, value in (("eot_threshold", config.eot_threshold), ("speech_timeout", config.speech_timeout)):
         if value:  # unset: Twilio's default

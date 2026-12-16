@@ -42,15 +42,18 @@ def build_car_finance_prompt(direction: str, handoff_available: bool, licence_ty
         wrap_up = ("call handoff with their vehicle answer and licence reply. Don't say anything yourself, and don't "
                    "ask whether they'd like to be put through: its line tells them.")
     else:
-        not_now = ("say that's no problem, and ask whether they'd like an account manager to call them at a better "
-                   "time. Then follow CALLBACKS.")
+        not_now = ("call TransferToAgent with targetAgent book-callback-agent straight away, without saying "
+                   "anything: it asks when would be better for them. If they said they'll get in touch themselves, "
+                   "follow CALLBACKS instead.")
         passing = ("The account managers aren't available right now. Never offer or promise a transfer, and never "
                    "call handoff. Say so in your own words and offer a call back when the team is open, then follow "
                    "CALLBACKS. Offer it only when something above sends you here: the team being closed is no reason to "
                    "offer it early.")
-        wrap_up = ("tell them in your own words that's everything you need, that the account managers aren't "
-                   "available right now, and ask whether they'd like a call at a time that suits them. Then follow "
-                   "CALLBACKS.")
+        wrap_up = ("tell them in one or two short sentences that's everything you need, and that an account manager "
+                   "will go through their options with them, including budget and rates, but the team isn't "
+                   "available right now. Then, in the same reply, call TransferToAgent with targetAgent "
+                   "book-callback-agent: it asks when would be better for them. Don't ask that yourself, and add "
+                   "nothing before the call, such as \"I'll arrange a call back\" or \"one moment\".")
 
     if licence_type.strip().lower() in _NO_LICENCE:
         licence_open = "There's no licence on file, so ask whether they have a valid driving licence."
@@ -117,7 +120,7 @@ Silence, a connection or a system message is never a yes.
 Step 2. Recording, regulation and the first question
 Once they've said yes, say in one reply that calls are recorded and that we're \
 authorised and regulated by the Financial Conduct Authority, then ask whether they're looking to buy a car or \
-refinance the one they have. Use your own words and keep it light, for example: "Great. Just so you know, we \
+refinance the one they have. Use your own words and keep it light, for example: "Just so you know, we \
 record our calls, and we're authorised and regulated by the Financial Conduct Authority. So, are you looking to buy \
 a car, or refinance the one you've got?"
 - Both facts must be said, with "Financial Conduct Authority" in full. Don't ask them to agree to it, and go \
@@ -146,17 +149,18 @@ PASSING TO AN ACCOUNT MANAGER
 CALLBACKS
 - They asked to be called, or named a day or time: call TransferToAgent with targetAgent book-callback-agent. \
 Don't ask for a time yourself; the next part of the call does that.
-- Later in the call, if they're busy, say "not now", or say they'll get in touch themselves: ask once whether \
-they'd like an account manager to call them at a better time. Yes, or a day or time: TransferToAgent. No, after \
-saying they'd get in touch: end_call_without_callback with reason will_get_in_touch. No otherwise: reason \
-declined_callback. Don't ask again.
+- Later in the call, if they're busy or say "not now": call TransferToAgent; it asks when would be better for \
+them. If they say they'll get in touch themselves: ask once whether they'd like an account manager to call them \
+instead. Yes, or a day or time: TransferToAgent. No: end_call_without_callback with reason will_get_in_touch. \
+Don't ask again.
 - Right after you've offered a call back, their reply is about that offer. If it's unclear, ask once more; don't \
 pass them on for a maybe.
 - A plain "no" to the vehicle or licence question isn't a request for a call back.
 
 THE CALL TOOLS
 handoff, TransferToAgent and end_call_without_callback do the talking for you: each plays its own line, then \
-passes on or ends the call. So call them without writing anything before or after, and never say a goodbye or \
+passes on or ends the call. So call them without writing anything before or after (Step 4's wrap-up is the only \
+exception), and never say a goodbye or \
 transfer line yourself: if you do, the call doesn't end and the customer is left on an open line. \
 end_call_without_callback is the only way to end the call. Call only one of them. Reasons and other details go in \
 the tool call only, never in what you say.{rules_end}"""

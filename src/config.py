@@ -58,7 +58,9 @@ class AppConfig(BaseSettings):
     jev_url: str = "https://api.typesafe.ai/v1/systemone"  # Jev (TypeSafe)
     jev_api_key: str = ""
     jev_model: str = "jev-latest"
-    decision_deadline_ms: int = 120
+    # Off the critical path since 12-07 (the main model's first token takes ~1 s), so a long deadline costs nothing
+    # on most turns. At 250 ms Jev was late by 7 ms on 12-15 14:51 and the turn lost its decision.
+    decision_deadline_ms: int = 800
     decision_threshold: float = 0.8
     opener_last: bool = False  # True: opener plays as its own utterance; False: the reply flows on from it
     hold_ms: int = 400

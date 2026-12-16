@@ -1,6 +1,7 @@
 """Mock tools for the car finance agent (AGENT_PROFILE=car_finance), so its conversation can be tested before the
 real tools exist. Each logs its arguments (visible on the tool span) and returns success. Nothing is spoken for them,
-and the call doesn't end or transfer: the caller hangs up to finish the test."""
+and the call doesn't end or transfer: the caller hangs up to finish the test. TransferToAgent has the main model play
+the callback booking agent ("When would be better for you?"), so the call-back path can be heard end to end."""
 from __future__ import annotations
 import logging
 from typing import Any
@@ -70,14 +71,23 @@ class HandoffTool(_MockTool):
 
 class TransferToAgentTool(_MockTool):
     _name = "TransferToAgent"
-    _description = ("Hand the call to another agent. book-callback-agent arranges a call back with an account "
-                    "manager. The handover line is spoken for you; say nothing yourself.")
+    _description = ("Hand the call to another agent. book-callback-agent asks when would suit them and arranges a "
+                    "call back with an account manager. Don't ask for a time yourself.")
     _parameters = {
         "type": "object",
         "properties": {"targetAgent": {"type": "string", "enum": ["book-callback-agent"]}},
         "required": ["targetAgent"],
     }
     _outcome = "goes to the callback booking agent"
+
+    async def run(self, args: dict[str, Any], state: SessionState) -> ToolResult:
+        """Stands in for the callback booking agent, so the call carries on to a time instead of an open line."""
+        logger.info("tool=%s (mock) callSid=%s args=%s", self.name, state.call_sid, args)
+        return ToolResult(tool_name=self.name, success=True, data={"status": (
+            "Mock: you now play the callback booking agent. Ask \"When would be better for you?\" in those words, "
+            "and nothing else. When they give a day or time, say it back in a few words and that an account manager "
+            "will call them then. If they don't want a call, call end_call_without_callback with reason "
+            "declined_callback.")})
 
 
 car_finance_registry = ToolRegistry()

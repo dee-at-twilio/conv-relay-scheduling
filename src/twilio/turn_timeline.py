@@ -108,6 +108,7 @@ class VoiceTurn:
         self._filler_ns: int | None = None        # the controller's filler went out (T0); not part of sent_text
         self._filler_audio_ns: int | None = None
         self._filler_done = False
+        self._filler_words: list[str] = []  # until its tokensPlayed arrives
         self.processing_done = False
         self.ended = False
 
@@ -171,6 +172,7 @@ class VoiceTurn:
         if self.ended:
             return
         self._filler_ns = time.time_ns()
+        self._filler_words = _words(text)
         self.span.add_event("filler sent", {"text": text})
         self.span.set_attributes({"turn.filler": text, "latency.filler_sent_ms": _ms(self._start_ns, self._filler_ns)})
 
@@ -272,6 +274,14 @@ class VoiceTurn:
             return
         self._agent_speech_ns += now - start
         _stage_span("agent speaking", self.span, start, now, {"audio.cut_short": cut_short})
+
+    def consume_filler_played(self, words: list[str]) -> bool:
+        """The filler's own tokensPlayed, before any of our text has played. Without this, "Right." matched the last
+        word of "…is that right?" and the turn counted as fully played before the reply began (12-15 14:51)."""
+        if self.ended or not self._filler_words or self._played_words or words != self._filler_words:
+            return False
+        self._filler_words = []
+        return True
 
     def consume_played(self, words: list[str]) -> bool:
         """If `words` (a tokensPlayed chunk) is the next unplayed part of our text, claim it."""
@@ -432,10 +442,15 @@ class TurnTimeline:
             nxt.on_agent_audio(True, now)
 
     def _route_tokens_played(self, value: Any, now: int) -> None:
+        words = _words(value) if isinstance(value, str) else []
+        # The filler can play before its turn has sent any text, so before the turn is queued for playback
+        filler_owner = next((t for t in self._open_turns() if t.consume_filler_played(words)), None)
+        if filler_owner:
+            filler_owner.on_tokens_played(value)  # heard, but not the turn's text
+            return
         queued = self._queued()
         if not queued:
             return
-        words = _words(value) if isinstance(value, str) else []
         owner = next((t for t in queued if t.consume_played(words)), None) or self._playing_turn() or queued[0]
         for earlier in queued[:queued.index(owner)]:
             earlier.playback_done(now)  # FIFO: anything queued before the owner has finished playing

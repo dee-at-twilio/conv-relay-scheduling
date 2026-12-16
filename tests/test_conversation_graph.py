@@ -1,12 +1,13 @@
 """The first-output gate in conversation_graph._run_turn (T1): the main model starts at once, its first output waits
 for TurnHooks.first_output. The LLM stream is faked: no network."""
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from src.llm.llm_service import TextToken
-from src.models.session import SessionState
+from src.models.session import ConversationMessage, SessionState
 from src.orchestration import conversation_graph as graph
 
 
@@ -77,6 +78,23 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
     async def test_stop_drops_the_answer(self):
         await self.run_turn(Hooks("stop"))
         self.assertEqual(self.turn.sent, [])
+
+    def test_turn_notes_stay_with_the_callers_words_after_a_tool_round(self):
+        # 12-15 14:51: the directive after TransferToAgent's result made the model ask the licence question again
+        caller = ConversationMessage(role="user", content="Four.")
+        call = {"id": "c1", "type": "function", "function": {"name": "TransferToAgent", "arguments": "{}"}}
+        self.state.messages.extend([
+            ConversationMessage(role="assistant", content="Is that right?"), caller,
+            ConversationMessage(role="assistant", content=json.dumps({"tool_calls": [call]})),
+            ConversationMessage(role="tool", content="ok", tool_call_id="c1", tool_name="TransferToAgent"),
+        ])
+        caller = self.state.messages[1]  # the stored object: notes are placed by identity
+        messages = graph._build_messages(self.state, "cut off", before=caller, after=("filler", None, "directive"))
+        self.assertEqual([(m["role"], m["content"]) for m in messages[1:5]], [
+            ("assistant", "Is that right?"), ("system", "cut off"), ("user", "Four."), ("system", "filler"),
+        ])
+        self.assertEqual(messages[5], {"role": "system", "content": "directive"})
+        self.assertEqual(messages[-1], {"role": "tool", "tool_call_id": "c1", "content": "ok"})
 
 
 if __name__ == "__main__":

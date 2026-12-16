@@ -119,6 +119,7 @@ class _Hooks:
     def __init__(self, controller: TurnController, turn: _Turn, directive: str | None, cut_off_note: str | None):
         self._c, self._turn = controller, turn
         self.directive, self.cut_off_note = directive, cut_off_note
+        self.filler_note: str | None = None  # set when the T0 filler is spoken
         self.opener_last = controller._s.opener_last
 
     async def first_output(self) -> str | None:  # T1
@@ -371,6 +372,7 @@ class TurnController:
         phrase = phrases.FILLERS[self._fillers_said % len(phrases.FILLERS)]
         self._fillers_said += 1
         turn.filler_spoken = True
+        turn.hooks.filler_note = phrases.FILLER_NOTE.format(filler=phrase)  # the model can't see it otherwise
         await self._sender.speak(phrase, last=True)
         turn.voice.filler_sent(phrase)
 
@@ -381,7 +383,10 @@ class TurnController:
         decision = turn.decision or await self._decide(turn.text, voice)
         turn.decision, turn.opener_kind = decision, decision.opener_kind
         directive, step = self._apply_decision(voice, decision)
-        if (not directive and decision.response not in policy.FITS_QUESTION
+        # Skipped only when it confidently fits and is confidently clear. 12-15 13:58: "full" → "Four." was `answered`
+        # 0.88 but `misheard` 0.56, and the model asked the licence question a third time.
+        fits = decision.response in policy.FITS_QUESTION and decision.clarity == "clear"
+        if (not directive and not fits
                 and policy.may_be_misheard_answer(self._agent_last(before=turn.history_start), turn.text)):
             directive = phrases.SOUND_ALIKE_CHECK  # T14: before the model replies, not only at an end-call tool
             turn.end_checked = True  # one warning per turn: the end-call gate doesn't refuse again
